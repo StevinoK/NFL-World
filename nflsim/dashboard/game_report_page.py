@@ -171,7 +171,7 @@ def main() -> None:
         "Include", game_report.KINDS, default=game_report.KINDS, format_func=game_report.KIND_LABELS.get,
         key="report_kinds",
     )
-    controls = st.columns([3, 2, 1])
+    controls = st.columns([3, 2, 2, 1, 2])
     # Players are compared on season/range totals by default; team games per game.
     group_by = controls[0].radio(
         "Bars", game_report.GROUP_OPTIONS, horizontal=True,
@@ -181,12 +181,24 @@ def main() -> None:
         "Boxes", [game_report.LAYOUT_PACKED, game_report.LAYOUT_STACKED], horizontal=True,
         key="report_layout",
     )
-    min_plays = controls[2].number_input(
+    sort_by = controls[2].radio(
+        "Order", game_report.SORT_OPTIONS, horizontal=True, key="report_sort_by",
+        index=game_report.SORT_OPTIONS.index(game_report.SORT_CHRONO),
+        help="Left to right within each position group: best net EPA first, or earliest game first "
+             "(a bar spanning several games sorts by its first one).",
+    )
+    min_plays = controls[3].number_input(
         "Min plays", min_value=1, value=1, step=1, key="report_min_plays",
         help="Minimum plays (passes, targets, carries, scrambles, sacks and untargeted passes) for a bar to be shown.",
     )
-    if not seasons or not kinds:
-        st.info("Select at least one season and one play type.")
+    positions = controls[4].multiselect(
+        "Positions", game_report.POSITION_GROUPS, default=game_report.POSITION_GROUPS,
+        key="report_positions",
+        help="Narrows the player chart and table to these position groups (from nflverse season rosters; "
+             "FB/HB count as RB; Other is anyone else, e.g. linemen or defenders on trick plays).",
+    )
+    if not seasons or not kinds or not positions:
+        st.info("Select at least one season, one play type and one position.")
         return
 
     frames = []
@@ -268,15 +280,20 @@ def main() -> None:
         st.info("Pick at least one team game or player game to draw the report.")
         return
 
+    selected = game_report.filter_positions(selected, group_by, positions)
+    if selected.empty:
+        st.info("No players at the selected positions in the selection.")
+        return
     selected = game_report.filter_min_plays(selected, group_by, int(min_plays))
     if selected.empty:
         st.info(f"No players with at least {int(min_plays)} plays in the selection.")
         return
-    table = game_report.category_table(selected, group_by)
+    table = game_report.category_table(selected, group_by, sort_by)
 
-    fig = game_report.build_epa_figure(selected, group_by, layout=box_layout)
+    fig = game_report.build_epa_figure(selected, group_by, layout=box_layout, sort_by=sort_by)
     # Streamlit's chart theme drops plotly fill patterns, which hides the touchdown boxes.
-    st.plotly_chart(fig, use_container_width=True, theme=None)
+    # On phones, keep about 40 px per bar (room for the two-line player labels) and let the chart scroll sideways.
+    ui.phone_scroll("report_player_chart", 40 * len(table) + 110).plotly_chart(fig, use_container_width=True, theme=None)
     with st.expander("Table view", expanded=False):
         st.dataframe(table, use_container_width=True)
 

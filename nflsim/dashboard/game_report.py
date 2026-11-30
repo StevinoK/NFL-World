@@ -506,12 +506,31 @@ def _position_rank(position: str) -> int:
     return POSITION_GROUPS.index(position) if position in POSITION_GROUPS else len(POSITION_GROUPS)
 
 
-def unit_order(stacked: pd.DataFrame) -> List[str]:
-    """Bars grouped by position (QB, RB, WR, TE, Other), best net EPA first within each."""
-    units = stacked.groupby("unit_label").agg(net=("epa", "sum"), position=("unit_position", "first"))
+SORT_EPA = "Net EPA"
+SORT_CHRONO = "Chronological"
+SORT_OPTIONS = [SORT_EPA, SORT_CHRONO]
+
+
+def _ordered_labels(seg: pd.DataFrame, sort_by: str = SORT_EPA) -> List[str]:
+    """Unit labels grouped by position, then best net EPA first or earliest game first.
+
+    Chronological uses each bar's first (season, week); nflverse numbers playoff weeks after
+    the regular season, so that is calendar order. Bars from the same week fall back to net EPA.
+    """
+    units = seg.groupby("unit_label").agg(net=("epa", "sum"), position=("unit_position", "first"))
     units["rank"] = units["position"].map(_position_rank)
-    units = units.sort_values(["rank", "net"], ascending=[True, False])
+    if sort_by == SORT_CHRONO:
+        first = seg.sort_values(["season", "week"]).groupby("unit_label")[["season", "week"]].first()
+        units = units.join(first)
+        units = units.sort_values(["rank", "season", "week", "net"], ascending=[True, True, True, False])
+    else:
+        units = units.sort_values(["rank", "net"], ascending=[True, False])
     return list(units.index)
+
+
+def unit_order(stacked: pd.DataFrame, sort_by: str = SORT_EPA) -> List[str]:
+    """Bars grouped by position (QB, RB, WR, TE, Other); within each, ``sort_by`` order."""
+    return _ordered_labels(stacked, sort_by)
 
 
 def position_spans(stacked: pd.DataFrame, order: Sequence[str]) -> List[tuple]:
@@ -633,13 +652,14 @@ def build_epa_figure(
     layout: str = LAYOUT_PACKED,
     plot_width_px: float = 1100.0,
     height: int = 620,
+    sort_by: str = SORT_EPA,
 ) -> go.Figure:
     stacked = stack_segments(segments, group_by)
     fig = go.Figure()
     if stacked.empty:
         fig.update_layout(title=title)
         return fig
-    order = unit_order(stacked)
+    order = unit_order(stacked, sort_by)
     positions = {label: i for i, label in enumerate(order)}
 
     ups = stacked[stacked["positive"]].groupby("unit_label")["epa"].sum()
@@ -768,7 +788,9 @@ def build_epa_figure(
     return fig
 
 
-def category_table(segments: pd.DataFrame, group_by: str = GROUP_PLAYER_GAME) -> pd.DataFrame:
+def category_table(
+    segments: pd.DataFrame, group_by: str = GROUP_PLAYER_GAME, sort_by: str = SORT_EPA
+) -> pd.DataFrame:
     """Per-unit EPA by category (the table view of the chart)."""
     if segments.empty:
         return pd.DataFrame()
@@ -788,10 +810,9 @@ def category_table(segments: pd.DataFrame, group_by: str = GROUP_PLAYER_GAME) ->
     table = table.drop(columns=empty)
     table["TDs"] = tds.reindex(table.index).fillna(0).astype(int)
     table["Net EPA"] = table[[c for c in CATEGORIES if c in table.columns]].sum(axis=1)
+    table = table.reindex(_ordered_labels(seg, sort_by))
     table.index.name = "Player"
     table.columns.name = None
-    table["_rank"] = table["Pos"].map(_position_rank)
-    table = table.sort_values(["_rank", "Net EPA"], ascending=[True, False]).drop(columns="_rank")
     return table.round(2)
 
 
@@ -810,6 +831,26 @@ def filter_min_plays(segments: pd.DataFrame, group_by: str, min_plays: int) -> p
 
 
 filter_min_targets = filter_min_plays  # backward-compatible name
+
+
+def position_options(segments: pd.DataFrame) -> List[str]:
+    """Position groups present in ``segments``, in bar order (QB, RB, WR, TE, Other)."""
+    if segments.empty or "position" not in segments:
+        return []
+    return sorted(segments["position"].dropna().unique(), key=_position_rank)
+
+
+def filter_positions(segments: pd.DataFrame, group_by: str, positions: Iterable[str]) -> pd.DataFrame:
+    """Keep units (bars) whose position group is in ``positions``.
+
+    Filters on the bar's position (a player's most frequent group in the selection), so a
+    player listed under two groups across seasons keeps or loses the whole bar together.
+    """
+    wanted = set(positions)
+    if segments.empty:
+        return segments
+    keep = _unit_columns(segments, group_by)["unit_position"].isin(wanted).values
+    return segments[keep]
 
 
 def select_drives(segments: pd.DataFrame, game_id: str, drives: Iterable[int]) -> pd.DataFrame:

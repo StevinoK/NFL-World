@@ -286,7 +286,7 @@ def reports(store, collector, source):
     collector.results = pd.DataFrame(scores)
     collector.results.to_csv(source.RESULTS_PATH, index=False)
     pd.DataFrame(diagnostic).to_csv(source.ATTEMPT_DIAGNOSTICS_PATH, index=False)
-    pd.DataFrame(buckets).to_csv(source.PLAYCALL_BUCKET_DIAGNOSTICS_PATH, index=False)
+    pd.DataFrame(buckets).to_parquet(source.PLAYCALL_BUCKET_DIAGNOSTICS_PATH, index=False)
     pd.DataFrame(nan_rows).to_csv(source.NAN_INPUT_LOG_PATH, index=False)
     collector._write_summary()
     summary = json.loads(source.SUMMARY_PATH.read_text(encoding="utf-8"))

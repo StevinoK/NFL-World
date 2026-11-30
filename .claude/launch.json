@@ -8,6 +8,12 @@
       "port": 8516
     },
     {
+      "name": "nfl-hub-test",
+      "runtimeExecutable": "./NFL.venv/Scripts/python.exe",
+      "runtimeArgs": ["-m", "streamlit", "run", "nflsim/dashboard/hub.py", "--server.port", "8526", "--server.headless", "true", "--server.runOnSave", "true"],
+      "port": 8526
+    },
+    {
       "name": "nflsim-dashboard",
       "runtimeExecutable": "./NFL.venv/Scripts/python.exe",
       "runtimeArgs": ["-m", "nflsim.dashboard.run", "--server.port", "8517", "--server.headless", "true"],

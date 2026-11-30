@@ -24,7 +24,8 @@ RAW_RESULTS_DIR = WORKSPACE_DIR / "backtest_2025_game_results"
 HTML_REPORT_PATH = WORKSPACE_DIR / "backtest_2025_report.html"
 ATTEMPT_DIAGNOSTICS_PATH = WORKSPACE_DIR / "backtest_2025_attempt_diagnostics.csv"
 ATTEMPT_SUMMARY_PATH = WORKSPACE_DIR / "backtest_2025_attempt_summary.json"
-PLAYCALL_BUCKET_DIAGNOSTICS_PATH = WORKSPACE_DIR / "backtest_2025_playcall_bucket_diagnostics.csv"
+# One row per simulation and play-call bucket (millions of rows): parquet is about a sixth the size of CSV.
+PLAYCALL_BUCKET_DIAGNOSTICS_PATH = WORKSPACE_DIR / "backtest_2025_playcall_bucket_diagnostics.parquet"
 PLAYCALL_BUCKET_SUMMARY_PATH = WORKSPACE_DIR / "backtest_2025_playcall_bucket_summary.json"
 PLAYCALL_BUCKET_COMPARISON_PATH = WORKSPACE_DIR / "backtest_2025_playcall_bucket_comparison.csv"
 TEAM_OFFENSE_CALIBRATION_PATH = WORKSPACE_DIR / "backtest_2025_team_offense_calibration.csv"
@@ -534,7 +535,11 @@ class GameBacktester:
 
     @staticmethod
     def _load_table(path: Path) -> pd.DataFrame:
-        if not path.exists() or not path.read_text(encoding="utf-8", errors="ignore").strip():
+        if not path.exists():
+            return pd.DataFrame()
+        if path.suffix == ".parquet":
+            return pd.read_parquet(path)
+        if not path.read_text(encoding="utf-8", errors="ignore").strip():
             return pd.DataFrame()
         return pd.read_csv(path)
 
@@ -703,7 +708,7 @@ class GameBacktester:
         if set(dedupe_cols).issubset(combined.columns):
             combined = combined.drop_duplicates(subset=dedupe_cols, keep="last")
             combined = combined.sort_values(dedupe_cols).reset_index(drop=True)
-        combined.to_csv(PLAYCALL_BUCKET_DIAGNOSTICS_PATH, index=False)
+        combined.to_parquet(PLAYCALL_BUCKET_DIAGNOSTICS_PATH, index=False)
 
     def _actual_playcall_bucket_rates(self, game_ids: List[str]) -> pd.DataFrame:
         if not game_ids:

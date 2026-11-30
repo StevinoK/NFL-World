@@ -278,6 +278,27 @@ class PositionTest(unittest.TestCase):
         headers = [a.text for a in fig.layout.annotations]
         self.assertEqual(headers, ["<b>QB</b>", "<b>RB</b>", "<b>TE</b>"])
 
+    def test_position_filter(self) -> None:
+        self.assertEqual(gr.position_options(self.segments), ["QB", "RB", "TE"])
+        for group_by in gr.GROUP_OPTIONS:
+            qb_te = gr.filter_positions(self.segments, group_by, ["QB", "TE"])
+            self.assertEqual(set(qb_te["position"]), {"QB", "TE"})
+            table = gr.category_table(qb_te, group_by)
+            self.assertEqual(set(table["Pos"]), {"QB", "TE"})
+            headers = [a.text for a in gr.build_epa_figure(qb_te, group_by).layout.annotations]
+            self.assertEqual(headers, ["<b>QB</b>", "<b>TE</b>"])
+        self.assertTrue(gr.filter_positions(self.segments, gr.GROUP_PLAYER, []).empty)
+        self.assertEqual(len(gr.filter_positions(self.segments, gr.GROUP_PLAYER, gr.POSITION_GROUPS)),
+                         len(self.segments))
+
+    def test_position_filter_keeps_whole_bars(self) -> None:
+        # A player tagged TE in one season and Other in another keeps one combined bar.
+        seg = self.segments.copy()
+        p1 = seg.index[seg["player_id"] == "P1"]
+        seg.loc[p1[:1], "position"] = "Other"
+        kept = gr.filter_positions(seg, gr.GROUP_PLAYER, ["TE"])
+        self.assertEqual(len(kept[kept["player_id"] == "P1"]), len(p1))
+
     def test_position_group_aliases(self) -> None:
         self.assertEqual([gr.position_group(p) for p in ["FB", "hb", "WR", "OL", None]],
                          ["RB", "RB", "WR", "Other", "Other"])
@@ -306,6 +327,28 @@ class StackingTest(unittest.TestCase):
         kelce_games = per_game[per_game["player_id"] == "P1"]["unit"].nunique()
         self.assertEqual(kelce_games, 2)
         self.assertEqual(combined[combined["player_id"] == "P1"]["unit"].nunique(), 1)
+
+    def test_chronological_order(self) -> None:
+        week3 = sample_pbp()
+        # Week 4 is a copy with every play's EPA flipped, so EPA order and calendar order differ.
+        week4 = week3.assign(week=4, game_id="2025_04_KC_LV", defteam="LV", epa=-week3["epa"],
+                             air_epa=-week3["air_epa"], yac_epa=-week3["yac_epa"])
+        playoff = week3.assign(season=2025, week=19, season_type="POST", game_id="2025_19_KC_BUF")
+        earlier = week3.assign(season=2024, week=10, game_id="2024_10_KC_BUF")
+        pbp = pd.concat([playoff, week4, earlier, week3], ignore_index=True)
+        segments = gr.build_target_segments(pbp)
+        kelce = segments[segments["player_id"] == "P1"]
+        stacked = gr.stack_segments(kelce, gr.GROUP_PLAYER_GAME)
+        by_epa = gr.unit_order(stacked)
+        by_time = gr.unit_order(stacked, gr.SORT_CHRONO)
+        weeks = [label.split("<br>")[1].split(" v ")[0] for label in by_time]
+        self.assertEqual(weeks, ["KC W10", "KC W3", "KC W4", "KC W19P"])
+        self.assertNotEqual(by_epa, by_time)
+        table = gr.category_table(kelce, gr.GROUP_PLAYER_GAME, gr.SORT_CHRONO)
+        self.assertEqual(list(table.index), [label.replace("<br>", " · ") for label in by_time])
+        self.assertEqual(table.index.name, "Player")
+        fig = gr.build_epa_figure(kelce, gr.GROUP_PLAYER_GAME, sort_by=gr.SORT_CHRONO)
+        self.assertEqual(list(fig.layout.xaxis.ticktext), by_time)
 
     def test_selection_and_min_targets(self) -> None:
         segments = gr.build_target_segments(sample_pbp())

@@ -60,13 +60,31 @@ h3 {{ font-size: 1.05rem !important; font-weight: 600 !important; }}
 .stButton button, .stDownloadButton button {{ border-radius: 6px; font-weight: 500; }}
 [data-testid="stAlert"] {{ border-radius: 8px; }}
 [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {{ color: {MUTED}; opacity: 1; }}
+
+/* Phones: tighter margins, stacked header, thumb-sized buttons, and wide content scrolls sideways instead of squeezing. */
+@media (max-width: 640px) {{
+  .block-container, .stMainBlockContainer {{ padding: 3.25rem 0.9rem 3rem; }}
+  [data-testid="stHeader"] {{ background: {CANVAS}; }}
+  .modebar-container {{ display: none !important; }}
+  .nfl-header {{ flex-direction: column; align-items: flex-start; gap: 0.6rem; margin-bottom: 0.8rem; }}
+  .nfl-header .meta {{ max-width: 100%; justify-content: flex-start; }}
+  .nfl-header .title {{ font-size: 1.35rem; }}
+  .stButton button, .stDownloadButton button, .stFormSubmitButton button {{ min-height: 2.75rem; width: 100%; }}
+  input, select, textarea {{ font-size: 16px !important; }}
+  [data-testid="stMetric"] {{ padding: 0.55rem 0.75rem; }}
+  [data-testid="stMetricValue"] {{ font-size: 1.2rem; }}
+  [data-baseweb="tab-list"] {{ overflow-x: auto; scrollbar-width: none; }}
+  [data-testid="stMarkdownContainer"]:has(> table), [data-testid="stMarkdownContainer"]:has(table.nfl-table) {{ overflow-x: auto; }}
+  table.nfl-table {{ font-size: 12px; }}
+  .nfl-table td, .nfl-table th {{ padding-left: 8px; padding-right: 8px; }}
+}}
 </style>
 """
 
 
 def page(title: str, icon: str = "🏈") -> None:
     """Configure the page and inject the shared stylesheet. Call first, before any other Streamlit output."""
-    st.set_page_config(page_title=title, page_icon=icon, layout="wide", initial_sidebar_state="expanded")
+    st.set_page_config(page_title=title, page_icon=icon, layout="wide", initial_sidebar_state="auto")  # auto: open on desktop, closed on phones
     st.markdown(_CSS, unsafe_allow_html=True)
 
 
@@ -84,6 +102,17 @@ def header(title: str, subtitle: str | None = None, meta: dict[str, object] | No
 def section(label: str, container=None) -> None:
     """Small uppercase label that groups the controls under it."""
     (container or st).markdown(f'<div class="nfl-section">{html.escape(label)}</div>', unsafe_allow_html=True)
+
+
+def phone_scroll(key: str, min_width: int, container=None):
+    """A container whose content keeps at least ``min_width`` px on phones and scrolls sideways there.
+
+    For charts with many bars, which become unreadable when squeezed to a phone's width. Desktop is unaffected.
+    """
+    (container or st).markdown(
+        f"<style>@media (max-width: 640px) {{ .st-key-{key} {{ overflow-x: auto; }}"
+        f" .st-key-{key} > div {{ min-width: {int(min_width)}px; }} }}</style>", unsafe_allow_html=True)
+    return (container or st).container(key=key)
 
 
 def style_plotly(figure, *, height: int | None = None):
