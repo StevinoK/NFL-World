@@ -13,6 +13,9 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 import streamlit as st
+from streamlit.runtime.scriptrunner import get_script_run_ctx
+
+from nflsim.dashboard import launch
 
 DASHBOARD = REPO / "nflsim/dashboard"
 PAGES = {
@@ -32,4 +35,18 @@ PAGES = {
     ],
 }
 
-st.navigation(PAGES, position="top").run()
+page = st.navigation(PAGES, position="top")
+if launch.outdated():
+    c = st.columns([4, 1], vertical_alignment="center")
+    c[0].info("A newer version of the code is ready. Restarting the hub takes a few seconds and stops anything "
+              "still running on an open page.")
+    if c[1].button("Restart the hub", use_container_width=True):
+        launch.restart_later()
+        st.toast("Restarting...")
+# Mark this run so the scheduled restart waits for it (launch.busy()).
+context = get_script_run_ctx()
+marker = launch.run_started(context.session_id if context else "unknown")
+try:
+    page.run()
+finally:
+    launch.run_finished(marker)
