@@ -374,6 +374,39 @@ def attach_positions(segments: pd.DataFrame, roster_positions: Dict[str, str]) -
     return attach_roster(segments, roster)
 
 
+def starting_qbs(pbp: pd.DataFrame, roster: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """Each offense's starting QB per game: the passer on its first dropback.
+
+    A dropback is any play with a passer (passes, sacks, scrambles). With a roster, the
+    first dropback by a rostered QB wins, so a gadget pass by a receiver on the opening
+    drive doesn't make him the starter.
+    """
+    cols = ["game_id", "team", "starting_qb_id", "starting_qb"]
+    if pbp.empty or "passer_player_id" not in pbp:
+        return pd.DataFrame(columns=cols)
+    drops = pbp[pbp["passer_player_id"].notna() & pbp["posteam"].notna()]
+    drops = drops.sort_values(["game_id", "posteam", "play_id"])
+    drops = drops.assign(is_qb=False)
+    if roster is not None and not roster.empty and {"player_id", "position"} <= set(roster.columns):
+        qb_ids = set(roster.loc[roster["position"].astype(str).str.upper() == "QB", "player_id"])
+        drops = drops.assign(is_qb=drops["passer_player_id"].isin(qb_ids))
+    # Rostered QBs sort first within each game and team; play order breaks ties.
+    first = drops.sort_values(["game_id", "posteam", "is_qb", "play_id"], ascending=[True, True, False, True])
+    first = first.drop_duplicates(["game_id", "posteam"])
+    return pd.DataFrame({
+        "game_id": first["game_id"].values, "team": first["posteam"].values,
+        "starting_qb_id": first["passer_player_id"].values, "starting_qb": first["passer_player_name"].values,
+    })
+
+
+def attach_starting_qbs(segments: pd.DataFrame, starters: pd.DataFrame) -> pd.DataFrame:
+    """Add starting_qb_id / starting_qb (the player's own team's starter in that game)."""
+    seg = segments.drop(columns=["starting_qb_id", "starting_qb"], errors="ignore")
+    if seg.empty or starters.empty:
+        return seg.assign(starting_qb_id=None, starting_qb=None)
+    return seg.merge(starters, on=["game_id", "team"], how="left")
+
+
 def build_target_segments(pbp: pd.DataFrame) -> pd.DataFrame:
     """Targets only (receiving EPA)."""
     return build_player_segments(pbp, kinds=(KIND_TARGET,))
@@ -467,6 +500,12 @@ def _unit_columns(segments: pd.DataFrame, group_by: str) -> pd.DataFrame:
         seg["unit"] = seg["player_id"].astype(str) + "|" + seg["season"].astype(str)
         teams = seg.groupby("unit")["team"].agg(lambda s: "/".join(dict.fromkeys(s)))
         seg["unit_label"] = seg["player_name"] + "<br>" + seg["unit"].map(teams) + " " + seg["season"].astype(str)
+    elif len(seg[["season", "week"]].drop_duplicates()) == 1:
+        # One week: the week and opponent are the same for every bar, so just the name
+        # (plus the team when the bars come from more than one team).
+        seg["unit"] = seg["player_id"].astype(str) + "|" + seg["game_id"].astype(str)
+        multi_team = seg["team"].nunique() > 1
+        seg["unit_label"] = seg["player_name"].astype(str) + ("<br>" + seg["team"] if multi_team else "")
     else:
         seg["unit"] = seg["player_id"].astype(str) + "|" + seg["game_id"].astype(str)
         seg["unit_label"] = [
@@ -481,7 +520,28 @@ def _unit_columns(segments: pd.DataFrame, group_by: str) -> pd.DataFrame:
         seg["position"] = "Other"
     # One position group per bar (a player's most frequent group in the selection).
     seg["unit_position"] = seg.groupby("unit")["position"].transform(lambda s: s.mode().iloc[0])
+    seg["unit_qb"] = _unit_qbs(seg)
     return seg
+
+
+QB_MULTIPLE = "Several QBs"
+QB_UNKNOWN = "No QB listed"
+
+
+def _unit_qbs(seg: pd.DataFrame) -> pd.Series:
+    """Starting QB shared by every game in each bar, else QB_MULTIPLE (QB_UNKNOWN if none)."""
+    if "starting_qb_id" not in seg:
+        return pd.Series(QB_UNKNOWN, index=seg.index)
+    ids = seg["starting_qb_id"]
+    # Two starters with the same short name get their team added.
+    known = seg[ids.notna()].drop_duplicates("starting_qb_id")
+    clash = known.groupby("starting_qb")["starting_qb_id"].transform("nunique") > 1
+    display = dict(zip(known["starting_qb_id"], known["starting_qb"]))
+    for r in known[clash].itertuples():
+        display[r.starting_qb_id] = f"{r.starting_qb} ({r.team})"
+    per_unit = seg.assign(_qb=ids).groupby("unit")["_qb"].agg(lambda s: list(dict.fromkeys(s.dropna())))
+    label = per_unit.map(lambda q: display[q[0]] if len(q) == 1 else (QB_MULTIPLE if q else QB_UNKNOWN))
+    return seg["unit"].map(label)
 
 
 def stack_segments(segments: pd.DataFrame, group_by: str = GROUP_PLAYER_GAME) -> pd.DataFrame:
@@ -641,6 +701,42 @@ def pack_segments(
     return out.join(coords)
 
 
+# Background tints for "shade by starting QB": first eight starters (left to right) get a
+# hue; any more share the neutral tint. Low alpha keeps the outcome colors readable on top.
+QB_SHADES = ["#2a78d6", "#eda100", "#008300", "#e87ba4", "#6250d6", "#1baf7a", "#eb6834", "#e34948"]
+QB_SHADE_NEUTRAL = "#8f8e88"
+
+
+def _rgba(hex_color: str, alpha: float) -> str:
+    h = hex_color.lstrip("#")
+    return f"rgba({int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)},{alpha})"
+
+
+def qb_shade_colors(qbs_in_order: Sequence[str]) -> Dict[str, str]:
+    """Starting QB -> hex color, assigned in first-appearance order (never cycled)."""
+    colors: Dict[str, str] = {}
+    for qb in qbs_in_order:
+        if qb in colors:
+            continue
+        named = [q for q in colors if colors[q] != QB_SHADE_NEUTRAL]
+        if qb in (QB_MULTIPLE, QB_UNKNOWN) or len(named) >= len(QB_SHADES):
+            colors[qb] = QB_SHADE_NEUTRAL
+        else:
+            colors[qb] = QB_SHADES[len(named)]
+    return colors
+
+
+def qb_runs(unit_qbs: Sequence[str]) -> List[tuple]:
+    """(qb, first_index, last_index) for each contiguous run of bars with the same starter."""
+    runs: List[tuple] = []
+    for i, qb in enumerate(unit_qbs):
+        if runs and runs[-1][0] == qb:
+            runs[-1] = (qb, runs[-1][1], i)
+        else:
+            runs.append((qb, i, i))
+    return runs
+
+
 def _hover_desc(desc: object, width: int = 70) -> str:
     return "<br>".join(textwrap.wrap(str(desc), width)[:5])
 
@@ -653,6 +749,7 @@ def build_epa_figure(
     plot_width_px: float = 1100.0,
     height: int = 620,
     sort_by: str = SORT_EPA,
+    shade_by_qb: bool = False,
 ) -> go.Figure:
     stacked = stack_segments(segments, group_by)
     fig = go.Figure()
@@ -667,7 +764,8 @@ def build_epa_figure(
     top = max(float(ups.max()) if len(ups) else 0.0, 0.5)
     bottom = min(float(downs.min()) if len(downs) else 0.0, -0.5)
     pad = 0.04 * (top - bottom)
-    y_range = [bottom - pad, top + 2.5 * pad]  # extra headroom for the position headers
+    # Extra headroom for the position headers (and the starting-QB labels under them).
+    y_range = [bottom - pad, top + (5.0 if shade_by_qb else 2.5) * pad]
 
     if layout == LAYOUT_PACKED:
         plot_height_px = height - 110 - 110  # minus top legend/title and bottom tick labels
@@ -697,10 +795,13 @@ def build_epa_figure(
             continue
         # Plotly draws the legend swatch from the first bar; keep that one unpatterned.
         part = part.sort_values("td", key=lambda s: s.ne("none"), kind="stable")
+        games = [f"{week_label(s, w, t)} {tm} vs {o}" for s, w, t, tm, o in
+                 zip(part["season"], part["week"], part["season_type"], part["team"], part["opponent"])]
+        if shade_by_qb and "starting_qb" in part:
+            games = [g + (f" · QB {q}" if isinstance(q, str) else "") for g, q in zip(games, part["starting_qb"])]
         custom = np.stack([
             part["player_name"],
-            [f"{week_label(s, w, t)} {tm} vs {o}" for s, w, t, tm, o in
-             zip(part["season"], part["week"], part["season_type"], part["team"], part["opponent"])],
+            games,
             [f"Q{int(q)} {t}" if pd.notna(q) else "" for q, t in zip(part["qtr"], part["time"])],
             [_hover_desc(d) for d in part["desc"]],
             np.where(part["td"] == "none", "", np.where(part["td"] == "offense", " · TD", " · Defensive TD")),
@@ -753,9 +854,28 @@ def build_epa_figure(
         hovertemplate="<b>%{customdata[0]}</b> (%{customdata[2]})<br>Net %{y:+.2f} EPA on %{customdata[1]} plays<extra></extra>",
     ))
 
-    # Position groups: alternating shaded bands, separators and a header per group.
+    if shade_by_qb:
+        by_label = stacked.groupby("unit_label")["unit_qb"].first()
+        unit_qbs = [by_label[label] for label in order]
+        colors = qb_shade_colors(unit_qbs)
+        runs = qb_runs(unit_qbs)
+        # Name each starter once, over its widest run (the first one on ties), so
+        # interleaved bars (both teams in one game) don't repeat the name on every bar.
+        widest: Dict[str, tuple] = {}
+        for run in runs:
+            if run[0] not in widest or run[2] - run[1] > widest[run[0]][2] - widest[run[0]][1]:
+                widest[run[0]] = run
+        for qb, first, last in runs:
+            fig.add_shape(type="rect", xref="x", yref="paper", x0=first - 0.5, x1=last + 0.5, y0=0, y1=1,
+                          fillcolor=_rgba(colors[qb], 0.13), line=dict(width=0), layer="below")
+        for qb, first, last in widest.values():
+            fig.add_annotation(x=(first + last) / 2, y=0.945, xref="x", yref="paper", yanchor="top",
+                               text=qb, showarrow=False, font=dict(size=11, color="#52514e"),
+                               bgcolor=_rgba(colors[qb], 0.3), borderpad=2)
+
+    # Position groups: alternating shaded bands (unless QB shading is on), separators and a header per group.
     for n, (position, first, last) in enumerate(position_spans(stacked, order)):
-        if n % 2 == 0:
+        if n % 2 == 0 and not shade_by_qb:
             fig.add_shape(type="rect", xref="x", yref="paper", x0=first - 0.5, x1=last + 0.5, y0=0, y1=1,
                           fillcolor="rgba(128,128,128,0.07)", line=dict(width=0), layer="below")
         if n > 0:

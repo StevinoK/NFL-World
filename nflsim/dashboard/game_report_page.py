@@ -35,8 +35,9 @@ def load_pbp(season: int) -> pd.DataFrame:
 
 @st.cache_data(show_spinner=False, ttl=3600)
 def load_player_segments(season: int) -> pd.DataFrame:
-    segments = game_report.build_player_segments(load_pbp(season))
-    return game_report.attach_roster(segments, load_roster(season))
+    pbp, roster = load_pbp(season), load_roster(season)
+    segments = game_report.attach_roster(game_report.build_player_segments(pbp), roster)
+    return game_report.attach_starting_qbs(segments, game_report.starting_qbs(pbp, roster))
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
@@ -197,6 +198,11 @@ def main() -> None:
         help="Narrows the player chart and table to these position groups (from nflverse season rosters; "
              "FB/HB count as RB; Other is anyone else, e.g. linemen or defenders on trick plays).",
     )
+    shade_qb = st.checkbox(
+        "Shade by starting QB", value=False, key="report_shade_qb",
+        help="Tints each bar by its team's starting QB in that game (the passer on the first dropback). "
+             "A bar covering games with different starters is shaded gray as \"Several QBs\".",
+    )
     if not seasons or not kinds or not positions:
         st.info("Select at least one season, one play type and one position.")
         return
@@ -290,7 +296,8 @@ def main() -> None:
         return
     table = game_report.category_table(selected, group_by, sort_by)
 
-    fig = game_report.build_epa_figure(selected, group_by, layout=box_layout, sort_by=sort_by)
+    fig = game_report.build_epa_figure(selected, group_by, layout=box_layout, sort_by=sort_by,
+                                       shade_by_qb=shade_qb)
     # Streamlit's chart theme drops plotly fill patterns, which hides the touchdown boxes.
     # On phones, keep about 40 px per bar (room for the two-line player labels) and let the chart scroll sideways.
     ui.phone_scroll("report_player_chart", 40 * len(table) + 110).plotly_chart(fig, use_container_width=True, theme=None)

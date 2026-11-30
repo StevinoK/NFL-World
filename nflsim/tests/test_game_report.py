@@ -448,3 +448,48 @@ class PackingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SameWeekLabelAndStartingQbTest(unittest.TestCase):
+    def test_single_week_labels_are_names(self) -> None:
+        segments = gr.build_target_segments(sample_pbp())
+        labels = set(gr.stack_segments(segments, gr.GROUP_PLAYER_GAME)["unit_label"])
+        self.assertEqual(labels, {"T.Kelce", "I.Pacheco"})
+        # Two teams in the same week: the team stays to tell sides apart.
+        other = sample_pbp().assign(posteam="BUF", defteam="KC", receiver_player_id="B1",
+                                    receiver_player_name="D.Kincaid")
+        both = gr.build_target_segments(pd.concat([sample_pbp(), other.assign(play_id=other["play_id"] + 100)], ignore_index=True))
+        labels = set(gr.stack_segments(both, gr.GROUP_PLAYER_GAME)["unit_label"])
+        self.assertIn("T.Kelce<br>KC", labels)
+        self.assertIn("D.Kincaid<br>BUF", labels)
+
+    def test_starting_qb_skips_gadget_passer_and_shades(self) -> None:
+        week3 = sample_pbp().assign(passer_player_id="QB1", passer_player_name="P.Mahomes")
+        # Opening play is a receiver pass; the roster says only QB1/QB2 are quarterbacks.
+        week3.loc[0, ["passer_player_id", "passer_player_name"]] = ["W1", "R.Rice"]
+        week4 = sample_pbp().assign(week=4, game_id="2025_04_KC_LV", defteam="LV",
+                                    passer_player_id="QB2", passer_player_name="C.Wentz")
+        pbp = pd.concat([week3, week4], ignore_index=True)
+        roster = pd.DataFrame({"player_id": ["QB1", "QB2", "W1", "P1"], "position": ["QB", "QB", "WR", "TE"]})
+        starters = gr.starting_qbs(pbp, roster)
+        self.assertEqual(dict(zip(starters["game_id"], starters["starting_qb"])),
+                         {"2025_03_KC_BUF": "P.Mahomes", "2025_04_KC_LV": "C.Wentz"})
+        segments = gr.attach_starting_qbs(gr.build_target_segments(pbp), starters)
+        kelce = segments[segments["player_id"] == "P1"]
+        per_game = gr.stack_segments(kelce, gr.GROUP_PLAYER_GAME)
+        self.assertEqual(set(per_game["unit_qb"]), {"P.Mahomes", "C.Wentz"})
+        combined = gr.stack_segments(kelce, gr.GROUP_PLAYER)
+        self.assertEqual(set(combined["unit_qb"]), {gr.QB_MULTIPLE})
+        fig = gr.build_epa_figure(kelce, gr.GROUP_PLAYER_GAME, sort_by=gr.SORT_CHRONO, shade_by_qb=True)
+        texts = [a.text for a in fig.layout.annotations]
+        self.assertEqual(texts[:2], ["P.Mahomes", "C.Wentz"])
+        self.assertEqual(len([s for s in fig.layout.shapes if s.type == "rect"]), 2)
+        plain = gr.build_epa_figure(kelce, gr.GROUP_PLAYER_GAME, sort_by=gr.SORT_CHRONO)
+        self.assertNotIn("P.Mahomes", [a.text for a in plain.layout.annotations])
+
+    def test_shade_colors_never_cycle(self) -> None:
+        qbs = [f"Q{i}" for i in range(10)] + [gr.QB_MULTIPLE, "Q0"]
+        colors = gr.qb_shade_colors(qbs)
+        self.assertEqual([colors[f"Q{i}"] for i in range(8)], gr.QB_SHADES)
+        self.assertEqual({colors["Q8"], colors["Q9"], colors[gr.QB_MULTIPLE]}, {gr.QB_SHADE_NEUTRAL})
+        self.assertEqual(gr.qb_runs(["A", "A", "B", "A"]), [("A", 0, 1), ("B", 2, 2), ("A", 3, 3)])
