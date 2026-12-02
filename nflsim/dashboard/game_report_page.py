@@ -117,7 +117,9 @@ def render_single_game(pbp: pd.DataFrame, segments: pd.DataFrame) -> Optional[pd
         st.info("No completed games found for the selected seasons.")
         return None
     labels = dict(zip(catalog["label"], catalog["game_id"]))
-    game_id = labels[st.selectbox("Game", list(labels), key="report_single_game")]
+    game_label = st.selectbox("Game", list(labels), key="report_single_game")
+    game_id = labels[game_label]
+    game_name = game_label.replace("·", "").replace("@", "at")
     plays = game_flow.game_plays(pbp, game_id)
     home, away = plays["home_team"].iloc[0], plays["away_team"].iloc[0]
     colors = matchup_colors(home, away)
@@ -132,14 +134,12 @@ def render_single_game(pbp: pd.DataFrame, segments: pd.DataFrame) -> Optional[pd
         help="Uses nflverse's win probability that also accounts for the closing point spread.",
     )
     left, right = st.columns(2)
-    left.plotly_chart(
-        game_flow.build_wp_figure(plays, colors[home], colors[away], spread_adjusted=spread),
-        use_container_width=True, theme=None,
-    )
-    right.plotly_chart(
-        game_flow.build_epa_worm(plays, colors, include_special_teams=include_st),
-        use_container_width=True, theme=None,
-    )
+    wp_fig = game_flow.build_wp_figure(plays, colors[home], colors[away], spread_adjusted=spread)
+    left.plotly_chart(wp_fig, use_container_width=True, theme=None)
+    ui.image_actions(wp_fig, f"{game_name} win probability", container=left)
+    worm_fig = game_flow.build_epa_worm(plays, colors, include_special_teams=include_st)
+    right.plotly_chart(worm_fig, use_container_width=True, theme=None)
+    ui.image_actions(worm_fig, f"{game_name} cumulative EPA", container=right)
 
     all_drives = game_flow.drive_summary(plays, include_special_teams=include_st)
     halves = [h for h in game_flow.HALVES if h in set(game_flow.drive_half(all_drives["qtr"]))] if len(all_drives) else []
@@ -163,6 +163,8 @@ def render_single_game(pbp: pd.DataFrame, segments: pd.DataFrame) -> Optional[pd
             drive_fig, use_container_width=True, theme=None,
             on_select="rerun", selection_mode=("points", "box"), key=chart_key,
         )
+        # Wide enough that each drive keeps its team and result label.
+        ui.image_actions(drive_fig, f"{game_name} EPA per drive", width=max(ui.ARTICLE_WIDTH, 44 * len(drives) + 110))
     with st.expander("Drive table", expanded=False):
         st.dataframe(game_flow.drive_table(drives), use_container_width=True)
 
@@ -323,6 +325,7 @@ def main() -> None:
     # Streamlit's chart theme drops plotly fill patterns, which hides the touchdown boxes.
     # On phones, keep about 40 px per bar (room for the two-line player labels) and let the chart scroll sideways.
     ui.phone_scroll("report_player_chart", 40 * len(table) + 110).plotly_chart(fig, use_container_width=True, theme=None)
+    ui.image_actions(fig, "player EPA by outcome", width=max(ui.ARTICLE_WIDTH, 40 * len(table) + 110))
     with st.expander("Table view", expanded=False):
         st.dataframe(table, use_container_width=True)
 
