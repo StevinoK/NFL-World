@@ -137,8 +137,10 @@ def render_single_game(pbp: pd.DataFrame, segments: pd.DataFrame) -> Optional[pd
     )
 
     drives = game_flow.drive_summary(plays, include_special_teams=include_st)
-    event = st.plotly_chart(
-        game_flow.build_drive_figure(drives, colors), use_container_width=True, theme=None,
+    drive_fig = game_flow.build_drive_figure(drives, colors, game_flow.drive_segments(plays, drives, include_st))
+    # On phones, about 44 px per drive (room for the team and result under each bar), scrolling sideways.
+    event = ui.phone_scroll("report_drive_chart", 44 * len(drives) + 110).plotly_chart(
+        drive_fig, use_container_width=True, theme=None,
         on_select="rerun", selection_mode=("points", "box"), key=f"report_drive_chart_{game_id}",
     )
     with st.expander("Drive table", expanded=False):

@@ -86,8 +86,22 @@ class GameFlowTest(unittest.TestCase):
         finals = {trace.name: trace.y[-1] for trace in worm.data}
         self.assertAlmostEqual(finals["AWY offense"], -0.2)
         self.assertAlmostEqual(finals["HOM offense"], 2.4)
-        drive_fig = gf.build_drive_figure(gf.drive_summary(self.plays), colors)
-        self.assertEqual({t.name for t in drive_fig.data}, {"HOM", "AWY"})
+        for include_st in (False, True):
+            drives = gf.drive_summary(self.plays, include_special_teams=include_st)
+            segments = gf.drive_segments(self.plays, drives, include_st)
+            # Every drive's boxes add up to its EPA.
+            totals = segments.groupby("seq")["epa"].sum().reindex(drives["seq"], fill_value=0.0)
+            np.testing.assert_allclose(totals.to_numpy(), drives["epa"].to_numpy())
+            drive_fig = gf.build_drive_figure(drives, colors, segments)
+            names = {t.name for t in drive_fig.data}
+            self.assertIn("Drive EPA", names)
+            self.assertIn("Penalty", names)  # the nullified holding play
+            self.assertEqual("Special teams" in names, include_st)
+            self.assertEqual(list(drive_fig.layout.xaxis.ticktext)[1], "HOM<br><b>TD</b>")
+            # Packed boxes stay inside their drive's slot, so a click maps back to the drive.
+            for trace in drive_fig.data:
+                if trace.type == "bar" and trace.width is not None and len(trace.x) and max(trace.width) > 0:
+                    self.assertTrue(all(abs(x - round(x)) < 0.5 for x in trace.x))
 
     def test_catalog_and_colors(self) -> None:
         cat = gf.game_catalog(sample_game())

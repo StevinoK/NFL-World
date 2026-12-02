@@ -268,44 +268,154 @@ def build_epa_worm(
     return fig
 
 
-def build_drive_figure(drives: pd.DataFrame, colors: Dict[str, str], height: int = 360) -> go.Figure:
-    """Bar per drive in game order: height = drive EPA, color = offense, label = result."""
+# Drive bars reuse the player chart's outcome boxes. Each scrimmage play is counted once:
+# passes as the QB's (air/YAC split), runs, scrambles, sacks and untargeted passes. Plays
+# that split can't place (kneels, unparsed penalties, special teams when included) get
+# "Penalty", "Other" or "Special teams", so a bar's boxes always add up to the drive's EPA.
+EXTRA_CATEGORY_COLORS = {"Other": "#c3c2b7", "Special teams": "#3d3d3a"}
+
+
+def _drive_categories() -> List[str]:
+    from nflsim.dashboard import game_report as gr
+
+    return list(gr.CATEGORIES) + list(EXTRA_CATEGORY_COLORS)
+
+
+def drive_segments(plays: pd.DataFrame, drives: pd.DataFrame, include_special_teams: bool = False) -> pd.DataFrame:
+    """One row per outcome box of every counted play, tagged with its drive's ``seq``."""
+    from nflsim.dashboard import game_report as gr
+
+    counted = counted_plays(plays, include_special_teams)
+    counted = counted[counted["fixed_drive"].notna()]
+    kinds = (gr.KIND_PASS, gr.KIND_RUSH, gr.KIND_SCRAMBLE, gr.KIND_SACK, gr.KIND_UNTARGETED)
+    seg = gr.build_player_segments(counted, kinds=kinds)
+    seg = seg[seg["play_id"].isin(counted["play_id"])]
+    rest = counted[~counted["play_id"].isin(seg["play_id"])]
+    if not rest.empty:
+        td = rest["touchdown"].fillna(0).astype(float) > 0
+        td_team = rest["td_team"] if "td_team" in rest else rest["posteam"]
+        extra = pd.DataFrame({
+            "play_id": rest["play_id"], "drive": rest["fixed_drive"], "team": rest["posteam"],
+            "qtr": rest["qtr"], "time": rest["time"], "desc": rest["desc"], "epa": rest["epa"].astype(float),
+            "category": np.where(rest["is_special"], "Special teams",
+                                 np.where(rest["play_type"].eq("no_play"), "Penalty", "Other")),
+            "td": np.where(~td, "none", np.where(td_team.eq(rest["posteam"]), "offense", "defense")),
+        })
+        seg = pd.concat([seg, extra], ignore_index=True)
+    seq = dict(zip(drives["drive"].astype(int), drives["seq"]))
+    seg = seg.assign(seq=seg["drive"].astype(float).astype(int).map(seq))
+    return seg[seg["seq"].notna()].reset_index(drop=True)
+
+
+def build_drive_figure(
+    drives: pd.DataFrame,
+    colors: Dict[str, str],
+    segments: Optional[pd.DataFrame] = None,
+    height: int = 400,
+    plot_width_px: float = 1100.0,
+) -> go.Figure:
+    """Bar per drive in game order, built from per-play outcome boxes (area = EPA) as in the
+    player chart. Each drive's slot is tinted with the offense's color, the axis names the
+    offense and the result, and the diamond (offense color) marks the drive's net EPA."""
+    from nflsim.dashboard import game_report as gr
+
+    categories = _drive_categories()
+    category_colors = {**gr.CATEGORY_COLORS, **EXTRA_CATEGORY_COLORS}
     fig = go.Figure()
-    for team in drives["team"].unique():
-        own = drives[drives["team"] == team]
-        custom = np.stack([
-            own["drive"], own["qtr"], own["clock"].astype(str), own["start"].fillna("").astype(str),
-            own["plays"].fillna(0).astype(int), own["yards"].astype(int), own["top"].fillna("").astype(str),
-            own["result"], own["epa_per_play"].fillna(0.0).round(2),
-            (own["success_rate"].fillna(0) * 100).round(0),
-        ], axis=-1)
-        fig.add_trace(go.Bar(
-            x=own["seq"], y=own["epa"], name=team, marker=dict(color=colors[team]),
-            text=own["result_short"], textposition="outside", cliponaxis=False,
-            textfont=dict(size=11), customdata=custom,
-            hovertemplate=(
-                f"<b>{team}</b> drive %{{x}} · Q%{{customdata[1]}} %{{customdata[2]}}<br>"
-                "Start %{customdata[3]} · %{customdata[4]} plays, %{customdata[5]} yds, TOP %{customdata[6]}<br>"
-                "%{customdata[7]}<br>EPA %{y:+.2f} (%{customdata[8]:+.2f}/play) · success %{customdata[9]:.0f}%"
-                "<extra></extra>"
-            ),
-        ))
-    # Mark where each quarter's first drive starts.
+    if drives.empty:
+        fig.update_layout(title="EPA per drive", height=height)
+        return fig
+    seqs = drives["seq"].astype(int).tolist()
+    seg = segments if segments is not None else pd.DataFrame(columns=["seq", "epa", "category", "td"])
+    seg = seg[seg["epa"].astype(float) != 0].copy()
+    seg["positive"] = seg["epa"] > 0
+    seg["unit_label"] = seg["seq"].astype(int).astype(str)
+
+    ups = seg[seg["positive"]].groupby("seq")["epa"].sum()
+    downs = seg[~seg["positive"]].groupby("seq")["epa"].sum()
+    top = max(float(ups.max()) if len(ups) else 0.0, float(drives["epa"].max()), 0.5)
+    bottom = min(float(downs.min()) if len(downs) else 0.0, float(drives["epa"].min()), -0.5)
+    pad = 0.05 * (top - bottom)
+    y_range = [bottom - pad, top + 2.5 * pad]  # headroom for the quarter labels
+
+    for r in drives.itertuples():
+        fig.add_shape(type="rect", xref="x", yref="paper", x0=r.seq - 0.5, x1=r.seq + 0.5, y0=0, y1=1,
+                      fillcolor=_with_alpha(colors.get(r.team, "#8f8e88"), 0.10), line=dict(width=0), layer="below")
+
+    if not seg.empty:
+        order = [str(s) for s in range(1, max(seqs) + 1)]  # slot i holds drive i + 1
+        plot_height_px = height - 80 - 70
+        rects = gr.pack_segments(seg, order, px_per_x=plot_width_px / len(order),
+                                 px_per_y=plot_height_px / (y_range[1] - y_range[0]), categories=categories)
+        rects[["x0", "x1"]] += 1
+        teams = drives.set_index("seq")["team"]
+        outline = 1.2 if seg.groupby("seq").size().max() <= 20 else 0.6
+        for category in categories:
+            part = rects[rects["category"] == category]
+            if part.empty:
+                continue
+            # Plotly draws the legend swatch from the first bar; keep that one unpatterned.
+            part = part.sort_values("td", key=lambda s: s.ne("none"), kind="stable")
+            custom = np.stack([
+                [f"Drive {int(q)} · {teams[q]}" for q in part["seq"]],
+                [f"Q{int(q)} {t}" if pd.notna(q) else "" for q, t in zip(part["qtr"], part["time"])],
+                [gr._hover_desc(d) for d in part["desc"]],
+                np.where(part["td"] == "none", "", np.where(part["td"] == "offense", " · TD", " · Defensive TD")),
+                [f"{e:+.2f}" for e in part["epa"]],
+            ], axis=-1)
+            fig.add_trace(go.Bar(
+                name=category, legendgroup=category,
+                x=(part["x0"] + part["x1"]) / 2, y=part["y1"] - part["y0"], base=part["y0"],
+                width=part["x1"] - part["x0"],
+                marker=dict(color=category_colors[category], line=dict(color="rgba(255,255,255,0.85)", width=outline),
+                            pattern=dict(shape=[gr.TD_PATTERNS[t] for t in part["td"]], fillmode="overlay",
+                                         fgcolor="rgba(255,255,255,0.9)", size=6, solidity=0.3)),
+                customdata=custom,
+                hovertemplate=("<b>%{customdata[0]}</b> · %{customdata[1]}<br>" + category
+                               + ": %{customdata[4]} EPA%{customdata[3]}<br><br>%{customdata[2]}<extra></extra>"),
+            ))
+        for td_kind, label in (("offense", "Touchdown"), ("defense", "Defensive TD (return)")):
+            if (seg["td"] == td_kind).any():
+                fig.add_trace(go.Bar(
+                    name=label, x=[1], y=[0], base=[0], width=[0], hoverinfo="skip",
+                    marker=dict(color="rgba(0,0,0,0)", line=dict(color="#8f8e88", width=1),
+                                pattern=dict(shape=gr.TD_PATTERNS[td_kind], fillmode="replace", fgcolor="#52514e", size=6)),
+                ))
+
+    # Net drive EPA: a diamond in the offense's color, with the drive summary on hover.
+    custom = np.stack([
+        drives["team"], drives["qtr"], drives["clock"].astype(str), drives["start"].fillna("").astype(str),
+        drives["plays"].fillna(0).astype(int), drives["yards"].astype(int), drives["top"].fillna("").astype(str),
+        drives["result"], drives["epa_per_play"].fillna(0.0).round(2), (drives["success_rate"].fillna(0) * 100).round(0),
+    ], axis=-1)
+    fig.add_trace(go.Scatter(
+        name="Drive EPA", x=drives["seq"], y=drives["epa"], mode="markers", customdata=custom,
+        marker=dict(symbol="diamond", size=10, color=[colors.get(t, "#0b0b0b") for t in drives["team"]],
+                    line=dict(color="white", width=2)),
+        hovertemplate=(
+            "<b>%{customdata[0]}</b> drive %{x} · Q%{customdata[1]} %{customdata[2]}<br>"
+            "Start %{customdata[3]} · %{customdata[4]} plays, %{customdata[5]} yds, TOP %{customdata[6]}<br>"
+            "%{customdata[7]}<br>EPA %{y:+.2f} (%{customdata[8]:+.2f}/play) · success %{customdata[9]:.0f}%"
+            "<extra></extra>"
+        ),
+    ))
+
+    # Quarter starts: a dotted divider and a small label.
     firsts = drives.groupby("qtr")["seq"].min()
     for qtr, seq in firsts.items():
         if seq > 1:
-            fig.add_vline(x=seq - 0.5, line=dict(color="rgba(128,128,128,0.35)", width=1, dash="dot"))
-        fig.add_annotation(x=seq - 0.45, y=1.0, yref="paper", text="OT" if qtr > 4 else f"Q{qtr}",
+            fig.add_vline(x=seq - 0.5, line=dict(color="rgba(128,128,128,0.45)", width=1, dash="dot"))
+        fig.add_annotation(x=seq - 0.45, y=1.0, yref="paper", yanchor="top", text="OT" if qtr > 4 else f"Q{qtr}",
                            showarrow=False, xanchor="left", font=dict(size=11, color="#8f8e88"))
-    span = max(float(drives["epa"].abs().max()), 1.0)
-    fig.add_hline(y=0, line=dict(color="#52514e", width=1))
+    fig.add_hline(y=0, line=dict(color="#52514e", width=1.5))
+    ticktext = [f"{r.team}<br><b>{r.result_short or '—'}</b>" for r in drives.itertuples()]
     fig.update_layout(
-        title="EPA per drive", height=height, barmode="overlay", bargap=0.25,
-        margin=dict(t=60, b=40, l=60, r=20), plot_bgcolor="rgba(0,0,0,0)", hovermode="closest",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-        xaxis=dict(title="Drive", tickmode="linear", dtick=1, showgrid=False, zeroline=False),
-        yaxis=dict(title="EPA", range=[-span * 1.25, span * 1.25], gridcolor="rgba(128,128,128,0.15)",
-                   zeroline=False),
+        title=dict(text="EPA per drive", y=0.97), height=height, barmode="overlay", hovermode="closest",
+        margin=dict(t=80, b=50, l=60, r=20), plot_bgcolor="rgba(0,0,0,0)",
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0, font=dict(size=11)),
+        xaxis=dict(tickmode="array", tickvals=seqs, ticktext=ticktext, tickfont=dict(size=10), tickangle=0,
+                   range=[0.4, max(seqs) + 0.6], showgrid=False, zeroline=False),
+        yaxis=dict(title="EPA (box area ∝ EPA)", range=y_range, gridcolor="rgba(128,128,128,0.15)", zeroline=False),
     )
     return fig
 

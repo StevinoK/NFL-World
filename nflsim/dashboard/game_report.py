@@ -660,6 +660,7 @@ def pack_segments(
     px_per_x: float = 80.0,
     px_per_y: float = 20.0,
     slot_width: float = SLOT_WIDTH,
+    categories: Sequence[str] = tuple(CATEGORIES),
 ) -> pd.DataFrame:
     """Place each segment as a rectangle whose area is proportional to |EPA|.
 
@@ -680,7 +681,7 @@ def pack_segments(
         w_px, h_px = slot_width * px_per_x, total * px_per_y
         scale = w_px * h_px / total  # pixel area per EPA
         cat_totals = strip.groupby("category")["epa"].apply(lambda s: s.abs().sum())
-        cats = [c for c in CATEGORIES if c in cat_totals.index]
+        cats = [c for c in categories if c in cat_totals.index]
         band_y, cat_rects = 0.0, []
         for category in cats:
             band_h = cat_totals[category] * scale / w_px
