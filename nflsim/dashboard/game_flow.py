@@ -19,7 +19,7 @@ Definitions:
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -144,6 +144,47 @@ def drive_summary(plays: pd.DataFrame, include_special_teams: bool = False) -> p
         for r in drives.itertuples()
     ]
     return drives
+
+
+HALVES = ("1st half", "2nd half", "Overtime")
+
+
+def drive_half(qtr: pd.Series) -> pd.Series:
+    """Half a drive started in, from its first play's quarter."""
+    q = qtr.astype(int)
+    return pd.Series(np.where(q <= 2, HALVES[0], np.where(q <= 4, HALVES[1], HALVES[2])), index=qtr.index)
+
+
+def drive_outcomes(drives: pd.DataFrame) -> List[str]:
+    """Short results present in the game, in the order RESULT_SHORT lists them."""
+    present = set(drives["result_short"].fillna("").replace("", "—")) if len(drives) else set()
+    known = [r for r in RESULT_SHORT.values() if r in present]
+    return known + sorted(present - set(known))
+
+
+def filter_drives(
+    drives: pd.DataFrame,
+    teams: Optional[Sequence[str]] = None,
+    halves: Optional[Sequence[str]] = None,
+    outcomes: Optional[Sequence[str]] = None,
+) -> pd.DataFrame:
+    """Drives on offense for ``teams``, starting in ``halves``, ending in ``outcomes``
+    (short results); an empty or missing choice keeps everything. Keeps game numbering."""
+    keep = pd.Series(True, index=drives.index)
+    if teams:
+        keep &= drives["team"].isin(teams)
+    if halves:
+        keep &= drive_half(drives["qtr"]).isin(halves)
+    if outcomes:
+        keep &= drives["result_short"].fillna("").replace("", "—").isin(outcomes)
+    return drives[keep]
+
+
+def drive_at_x(drives: pd.DataFrame, xs: Iterable[float]) -> List[int]:
+    """Drive ids at chart x positions of ``build_drive_figure(drives, ...)``."""
+    ids = drives["drive"].tolist()
+    picks = {int(round(float(x))) for x in xs}
+    return [ids[p - 1] for p in sorted(picks) if 1 <= p <= len(ids)]
 
 
 def drive_table(drives: pd.DataFrame) -> pd.DataFrame:
@@ -325,11 +366,14 @@ def build_drive_figure(
     if drives.empty:
         fig.update_layout(title="EPA per drive", height=height)
         return fig
-    seqs = drives["seq"].astype(int).tolist()
+    # Drives sit at x = 1..n in game order, so a filtered set packs together; the drive
+    # number (``seq``) stays in the hover. ``drive_at_x`` maps a clicked x back to the drive.
+    drives = drives.reset_index(drop=True).assign(pos=np.arange(1, len(drives) + 1))
+    pos_of = dict(zip(drives["seq"].astype(int), drives["pos"]))
     seg = segments if segments is not None else pd.DataFrame(columns=["seq", "epa", "category", "td"])
-    seg = seg[seg["epa"].astype(float) != 0].copy()
+    seg = seg[(seg["epa"].astype(float) != 0) & seg["seq"].isin(list(pos_of))].copy()
     seg["positive"] = seg["epa"] > 0
-    seg["unit_label"] = seg["seq"].astype(int).astype(str)
+    seg["unit_label"] = seg["seq"].astype(int).map(pos_of).astype(str)
 
     ups = seg[seg["positive"]].groupby("seq")["epa"].sum()
     downs = seg[~seg["positive"]].groupby("seq")["epa"].sum()
@@ -339,11 +383,11 @@ def build_drive_figure(
     y_range = [bottom - pad, top + 2.5 * pad]  # headroom for the quarter labels
 
     for r in drives.itertuples():
-        fig.add_shape(type="rect", xref="x", yref="paper", x0=r.seq - 0.5, x1=r.seq + 0.5, y0=0, y1=1,
+        fig.add_shape(type="rect", xref="x", yref="paper", x0=r.pos - 0.5, x1=r.pos + 0.5, y0=0, y1=1,
                       fillcolor=_with_alpha(colors.get(r.team, "#8f8e88"), 0.10), line=dict(width=0), layer="below")
 
     if not seg.empty:
-        order = [str(s) for s in range(1, max(seqs) + 1)]  # slot i holds drive i + 1
+        order = [str(p) for p in drives["pos"]]  # slot i holds position i + 1
         plot_height_px = height - 80 - 70
         rects = gr.pack_segments(seg, order, px_per_x=plot_width_px / len(order),
                                  px_per_y=plot_height_px / (y_range[1] - y_range[0]), categories=categories)
@@ -387,13 +431,14 @@ def build_drive_figure(
         drives["team"], drives["qtr"], drives["clock"].astype(str), drives["start"].fillna("").astype(str),
         drives["plays"].fillna(0).astype(int), drives["yards"].astype(int), drives["top"].fillna("").astype(str),
         drives["result"], drives["epa_per_play"].fillna(0.0).round(2), (drives["success_rate"].fillna(0) * 100).round(0),
+        drives["seq"],
     ], axis=-1)
     fig.add_trace(go.Scatter(
-        name="Drive EPA", x=drives["seq"], y=drives["epa"], mode="markers", customdata=custom,
+        name="Drive EPA", x=drives["pos"], y=drives["epa"], mode="markers", customdata=custom,
         marker=dict(symbol="diamond", size=10, color=[colors.get(t, "#0b0b0b") for t in drives["team"]],
                     line=dict(color="white", width=2)),
         hovertemplate=(
-            "<b>%{customdata[0]}</b> drive %{x} · Q%{customdata[1]} %{customdata[2]}<br>"
+            "<b>%{customdata[0]}</b> drive %{customdata[10]} · Q%{customdata[1]} %{customdata[2]}<br>"
             "Start %{customdata[3]} · %{customdata[4]} plays, %{customdata[5]} yds, TOP %{customdata[6]}<br>"
             "%{customdata[7]}<br>EPA %{y:+.2f} (%{customdata[8]:+.2f}/play) · success %{customdata[9]:.0f}%"
             "<extra></extra>"
@@ -401,11 +446,11 @@ def build_drive_figure(
     ))
 
     # Quarter starts: a dotted divider and a small label.
-    firsts = drives.groupby("qtr")["seq"].min()
-    for qtr, seq in firsts.items():
-        if seq > 1:
-            fig.add_vline(x=seq - 0.5, line=dict(color="rgba(128,128,128,0.45)", width=1, dash="dot"))
-        fig.add_annotation(x=seq - 0.45, y=1.0, yref="paper", yanchor="top", text="OT" if qtr > 4 else f"Q{qtr}",
+    firsts = drives.groupby("qtr")["pos"].min()
+    for qtr, pos in firsts.items():
+        if pos > 1:
+            fig.add_vline(x=pos - 0.5, line=dict(color="rgba(128,128,128,0.45)", width=1, dash="dot"))
+        fig.add_annotation(x=pos - 0.45, y=1.0, yref="paper", yanchor="top", text="OT" if qtr > 4 else f"Q{qtr}",
                            showarrow=False, xanchor="left", font=dict(size=11, color="#8f8e88"))
     fig.add_hline(y=0, line=dict(color="#52514e", width=1.5))
     ticktext = [f"{r.team}<br><b>{r.result_short or '—'}</b>" for r in drives.itertuples()]
@@ -413,8 +458,8 @@ def build_drive_figure(
         title=dict(text="EPA per drive", y=0.97), height=height, barmode="overlay", hovermode="closest",
         margin=dict(t=80, b=50, l=60, r=20), plot_bgcolor="rgba(0,0,0,0)",
         legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0, font=dict(size=11)),
-        xaxis=dict(tickmode="array", tickvals=seqs, ticktext=ticktext, tickfont=dict(size=10), tickangle=0,
-                   range=[0.4, max(seqs) + 0.6], showgrid=False, zeroline=False),
+        xaxis=dict(tickmode="array", tickvals=drives["pos"].tolist(), ticktext=ticktext, tickfont=dict(size=10),
+                   tickangle=0, range=[0.4, len(drives) + 0.6], showgrid=False, zeroline=False),
         yaxis=dict(title="EPA (box area ∝ EPA)", range=y_range, gridcolor="rgba(128,128,128,0.15)", zeroline=False),
     )
     return fig

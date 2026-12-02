@@ -75,11 +75,15 @@ def render_drive_filter(
     game_id: str,
     drives: pd.DataFrame,
     chart_event: Optional[object] = None,
+    filtered: bool = False,
 ) -> pd.DataFrame:
-    """Drive picker for the player chart; clicking/box-selecting drive bars also sets it."""
+    """Drive picker for the player chart; clicking/box-selecting drive bars also sets it.
+    ``drives`` are the ones the drive chart shows; when ``filtered``, an empty picker means
+    just those drives rather than the whole game."""
+    chart_drives = drives
     drives = drives[drives["team"].isin(selected["team"].unique())]
     if drives.empty:
-        return selected
+        return selected.iloc[0:0] if filtered else selected
     options = drives["drive"].tolist()
     labels = dict(zip(drives["drive"], drives["label"]))
     key = f"report_drives_{game_id}"
@@ -87,8 +91,8 @@ def render_drive_filter(
 
     if chart_event is not None:
         points = chart_event.get("selection", {}).get("points", []) if hasattr(chart_event, "get") else []
-        seqs = {int(round(float(p["x"]))) for p in points if "x" in p}
-        from_chart = drives.loc[drives["seq"].isin(seqs), "drive"].tolist()
+        picked = game_flow.drive_at_x(chart_drives, [p["x"] for p in points if "x" in p])
+        from_chart = [d for d in picked if d in options]
         # Only a new chart selection overrides the picker, so manual edits stick.
         if st.session_state.get(sig_key) != tuple(from_chart):
             st.session_state[sig_key] = tuple(from_chart)
@@ -96,12 +100,13 @@ def render_drive_filter(
     if key in st.session_state:
         st.session_state[key] = [d for d in st.session_state[key] if d in options]
     chosen = st.multiselect(
-        "Drives", options, format_func=labels.get, key=key, placeholder="All drives",
-        help="Filters the player EPA chart; leave empty for all drives. Click or box-select "
-             "bars in the drive chart (double-click to clear), or pick here.",
+        "Drives", options, format_func=labels.get, key=key,
+        placeholder="All shown drives" if filtered else "All drives",
+        help="Filters the player EPA chart; leave empty for all drives in the drive chart. Click or "
+             "box-select bars in the drive chart (double-click to clear), or pick here.",
     )
     if not chosen:
-        return selected
+        return game_report.select_drives(selected, game_id, options) if filtered else selected
     return game_report.select_drives(selected, game_id, chosen)
 
 
@@ -136,19 +141,34 @@ def render_single_game(pbp: pd.DataFrame, segments: pd.DataFrame) -> Optional[pd
         use_container_width=True, theme=None,
     )
 
-    drives = game_flow.drive_summary(plays, include_special_teams=include_st)
-    drive_fig = game_flow.build_drive_figure(drives, colors, game_flow.drive_segments(plays, drives, include_st))
-    # On phones, about 44 px per drive (room for the team and result under each bar), scrolling sideways.
-    event = ui.phone_scroll("report_drive_chart", 44 * len(drives) + 110).plotly_chart(
-        drive_fig, use_container_width=True, theme=None,
-        on_select="rerun", selection_mode=("points", "box"), key=f"report_drive_chart_{game_id}",
-    )
+    all_drives = game_flow.drive_summary(plays, include_special_teams=include_st)
+    halves = [h for h in game_flow.HALVES if h in set(game_flow.drive_half(all_drives["qtr"]))] if len(all_drives) else []
+    pick = st.columns(3)
+    teams = pick[0].multiselect("Offense", [away, home], key=f"report_drive_teams_{game_id}", placeholder="Both teams")
+    half = pick[1].multiselect("Half", halves, key=f"report_drive_halves_{game_id}", placeholder="Whole game")
+    outcomes = pick[2].multiselect("Outcome", game_flow.drive_outcomes(all_drives),
+                                   key=f"report_drive_outcomes_{game_id}", placeholder="Any result")
+    drives = game_flow.filter_drives(all_drives, teams, half, outcomes)
+    filtered = len(drives) < len(all_drives)
+    if drives.empty:
+        st.info("No drives match these filters.")
+        event = None
+    else:
+        segs = game_flow.drive_segments(plays, all_drives, include_st)
+        drive_fig = game_flow.build_drive_figure(drives, colors, segs)
+        # On phones, about 44 px per drive (room for the team and result under each bar), scrolling sideways.
+        # The key changes with the filters so a selection never points at a different drive set.
+        chart_key = f"report_drive_chart_{game_id}_" + "|".join(["+".join(teams), "+".join(half), "+".join(outcomes)])
+        event = ui.phone_scroll("report_drive_chart", 44 * len(drives) + 110).plotly_chart(
+            drive_fig, use_container_width=True, theme=None,
+            on_select="rerun", selection_mode=("points", "box"), key=chart_key,
+        )
     with st.expander("Drive table", expanded=False):
         st.dataframe(game_flow.drive_table(drives), use_container_width=True)
 
     st.subheader("Player EPA")
     selected = segments[segments["game_id"] == game_id]
-    return render_drive_filter(selected, game_id, drives, event)
+    return render_drive_filter(selected, game_id, drives, event, filtered=filtered)
 
 
 def main() -> None:

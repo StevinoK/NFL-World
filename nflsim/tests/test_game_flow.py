@@ -103,6 +103,26 @@ class GameFlowTest(unittest.TestCase):
                 if trace.type == "bar" and trace.width is not None and len(trace.x) and max(trace.width) > 0:
                     self.assertTrue(all(abs(x - round(x)) < 0.5 for x in trace.x))
 
+    def test_drive_filters(self) -> None:
+        colors = {"HOM": "#2a78d6", "AWY": "#eb6834"}
+        drives = gf.drive_summary(self.plays)
+        self.assertEqual(gf.drive_half(drives["qtr"]).tolist(), ["1st half", "1st half", "Overtime"])
+        self.assertEqual(gf.drive_outcomes(drives), ["TD", "Punt"])
+        self.assertEqual(gf.filter_drives(drives, teams=["AWY"])["seq"].tolist(), [1, 3])
+        self.assertEqual(gf.filter_drives(drives, halves=["Overtime"])["seq"].tolist(), [3])
+        self.assertEqual(gf.filter_drives(drives, outcomes=["Punt"], halves=["1st half"])["seq"].tolist(), [1])
+        self.assertEqual(len(gf.filter_drives(drives, [], [], [])), 3)
+        # Filtered drives pack to x = 1..n; clicks map back through the shown set.
+        shown = gf.filter_drives(drives, teams=["AWY"])
+        segments = gf.drive_segments(self.plays, drives)
+        fig = gf.build_drive_figure(shown, colors, segments)
+        self.assertEqual(list(fig.layout.xaxis.tickvals), [1, 2])
+        bars = [t for t in fig.data if t.type == "bar" and t.width is not None and max(t.width, default=0) > 0]
+        self.assertTrue(bars)
+        self.assertTrue(all(0.5 < x < 2.5 for t in bars for x in t.x))
+        self.assertEqual(gf.drive_at_x(shown, [2.1, 1.9, 7]), [shown["drive"].iloc[1]])
+        self.assertEqual(gf.drive_at_x(shown, [0.8]), [shown["drive"].iloc[0]])
+
     def test_catalog_and_colors(self) -> None:
         cat = gf.game_catalog(sample_game())
         self.assertEqual(cat["label"].tolist(), ["2025 W1 · AWY 6 @ HOM 7"])
