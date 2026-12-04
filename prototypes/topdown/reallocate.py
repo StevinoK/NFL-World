@@ -8,6 +8,8 @@ as the source simulated them; only who gets the targets, carries, catches, yards
 
 Scoring the source, the prototype and the hybrid on the same games shows which layer each one does better.
 
+The source must list every passer (engine runs do; prototype runs list a backup's passing on the untracked row).
+
     python reallocate.py --data <parquet dir> --season 2026 --source <run dir> --output <run dir> [--allocation slot]
 """
 from __future__ import annotations

@@ -59,8 +59,20 @@ python -m nflsim.sim.joint_outcomes --season 2026 --run topdown=<run dir> --run 
 ```
 
 `score.py` calls the same functions without modification. It reads play-by-play from parquet and pools
-several seasons. `--scale alpha_targets=2` and similar options multiply a fitted constant, for sensitivity
-tests.
+several seasons. `--perfect 2` adds the perfect-model correction described below (`real_gap`), and `--season`
+covers run folders without `constants.json` (play-engine runs).
+
+Other options and tools:
+
+| | What it does |
+|---|---|
+| `sim.py --allocation slot` | Per-slot share concentrations and yards noise fit on training seasons (`calibrate.py`); the default `pooled` is round 1 |
+| `sim.py --team-layer copula\|factor` | Gaussian copula (full, or `--factors` low-rank) on the nearby games' marginals, in place of copying one game (`team_layer.py`) |
+| `sim.py --scale alpha_targets=2` | Multiplies a fitted constant, for sensitivity tests |
+| `reallocate.py` | Another run's team totals and scores (for example a play-engine run) with this player allocation |
+| `mix.py` | Weighted mixtures of two runs' simulations, slots matched by player id |
+
+`TESTING_LOCALLY.md` lists what to run with the play engine.
 
 ## Results
 
@@ -139,9 +151,11 @@ sides) gives the real gap (`results/dependence_adjusted_2023-2026.csv`):
   That variant was tuned on the season it is scored on, so it is a diagnosis, not a result
   (`results/sensitivity_2025_*`). The cause is likely that one Dirichlet α for all players is fit by
   likelihood dominated by noisy depth players (WR4, TE3, RB3). Top players' shares are more stable.
-- **No shared talent uncertainty.** The analog copies another team's residuals, so this team's own mean error
-  is not shared across its players. The remaining offense-wide under-correlation (QB yards × points, RB TDs ×
-  points) is what a per-sim draw of team strength from its posterior would add.
+- **Not talent uncertainty, for single games.** An earlier draft of this section blamed the missing
+  per-simulation talent draw. That was wrong for single-game simulations: each analog residual is measured
+  against pregame means, so it already includes the model's mean error and its correlation across stats. An
+  extra talent draw would count that variance twice. Talent draws matter for multi-game (season) simulations,
+  and for parametric team layers whose residuals leave mean error out.
 
 ## Caveats
 
@@ -154,11 +168,71 @@ sides) gives the real gap (`results/dependence_adjusted_2023-2026.csv`):
   recent games).
 - Means are crude: no opponent adjustment, no player-value or weather inputs.
 
-## Next steps, if pursued
+## Round 2: generative variants, 995 games
 
-1. Fit share concentration by slot or share level on training seasons, scored by out-of-sample receiver
-   dispersion rather than Dirichlet-multinomial likelihood.
-2. Draw team strength (and player role) from its posterior once per simulation.
-3. Run the perfect-model check inside `joint_outcomes` and report gaps net of it, so artifacts stop showing up
-   as model errors for any simulator.
-4. Run `joint_outcomes` paired against a runtime run on the same games and slots.
+Four variants over the same 995 games, 1,000 sims each, scored with `score.py --perfect 2`. The mean real gap
+is the mean |perfect-model observed − observed| over the 21 pairs, so artifacts of the metric are netted out.
+Tables are in `results/variants/`.
+
+| Variant | Team layer | Allocation | Points CRPS | Mean \|log dispersion\| | Mean \|real gap\| |
+|---|---|---|---|---|---|
+| A (round 1) | analog | pooled | 5.338 | 0.058 | 0.043 |
+| **B** | analog | **per slot** | 5.346 | **0.043** | **0.030** |
+| C | Gaussian copula, full | per slot | 5.351 | 0.045 | 0.038 |
+| D | 3-factor model | per slot | 5.344 | 0.046 | 0.073 |
+
+**B: per-slot allocation (#1, reduced) holds up out of sample.** Fit on training seasons only:
+- **Concentrations** (method of moments, `calibrate.py`): top receivers get about twice the pooled value.
+  For example 2026 uses WR1 67, TE1 55, RB1 60 against a pooled 32, while RB1/RB2 carries stay near 11.
+- **Receiver dispersions:**
+
+  | | WR1 rec | WR1 yds | TE1 rec | TE1 yds | RB1 rec | WR2 rec |
+  |---|---|---|---|---|---|---|
+  | A | 0.90 | 0.92 | 0.88 | 0.84 | 0.91 | 0.87 |
+  | B | 0.97 | 0.98 | 0.96 | 0.89 | 0.98 | 0.92 |
+
+- **Dependence:** QB yards × WR1 yards real gap goes from −0.072 to −0.031. QB × TE1 goes from −0.056 to
+  −0.027, and WR1 × TE1 from −0.068 to −0.039.
+- **Per-catch yards noise** was already right: given actual catches, shape 1.3 calibrates WR and TE yards.
+  The excess spread came from targets.
+- **Two misses remain:**
+  - RB1 rush yards are a little wider (0.99 to 0.93). One carry-yards shape is shared with QBs, whose runs
+    (scrambles mixed with kneel-downs that lose yards) cannot be fit by a gamma split, so QB1 rushing yards stay
+    too narrow (1.13) at any shape.
+  - RB1 attempts stay at 0.91.
+- **On the review's 107 games, A and B tie** (0.057 vs 0.056 dispersion). At that sample size, a
+  perfect model scores about the same.
+
+**C and D: a parametric team layer does not beat copying real games (#2, #5).**
+- C keeps the same per-stat marginals but swaps "copy one game" for a Gaussian copula fit on all training
+  games. It fixes rush attempts × win (+0.064 to −0.036) but breaks:
+  - RB1 TDs × points (−0.10);
+  - QB attempts × team rushes (−0.09);
+  - INTs × win (+0.05).
+
+  The tail and context dependence that whole games carry is lost.
+- D's 3 factors explain 48% of the correlation and invent structure that isn't there:
+  - the two teams' points correlate at −0.17 in the sims (observed ≈ 0);
+  - team rushes × opponent points are off by −0.24;
+  - RB1 TDs × points are off by −0.18.
+
+  A low-rank latent-factor team model is the wrong base.
+
+**What this means for the generative options:**
+- A full hierarchical Bayesian model (#1) is worth building for the player layer: roles, concentrations and
+  efficiency.
+- Its team layer should stay nonparametric (analogs) or condition its dependence on game context. A global
+  Gaussian or low-rank structure loses to copying real games at this data size.
+
+Not tested here:
+- the drive model (#3) and sequence model (#4): CPU only, and they mainly matter for live or in-game states;
+- deep generative models of the box score (#6): too little data;
+- mixing with the play engine (#7): needs the engine's runs.
+
+## Next steps
+
+See `TESTING_LOCALLY.md` for the tests that need the play engine. Here:
+
+1. A carry-yards model per position, with QB runs as scrambles, designed runs and kneel-downs.
+2. Concentration as a function of the pregame share itself rather than the slot label.
+3. Context-conditioned analogs (pass rate, pace, weather) and K tuned on training seasons.

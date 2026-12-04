@@ -222,6 +222,11 @@ def simulate_team(totals, qb_share, team_slots, constants, rng):
                            "passing_touchdowns": rng.binomial(totals["pass_td"].astype(np.int64), qb_share),
                            "interceptions": rng.binomial(totals["ints"].astype(np.int64), qb_share),
                            "sacks": rng.binomial(totals["sacks"].astype(np.int64), qb_share)})
+        # The backup's passing goes on the untracked row, so team passing totals can be rebuilt from player rows.
+        qb = out["QB1"]
+        out[OTHER].update({"pass_attempts": totals["pass_att"] - qb["pass_attempts"], "completions": totals["completions"] - qb["completions"],
+                           "passing_yards": totals["pass_yds"] - qb["passing_yards"], "passing_touchdowns": totals["pass_td"] - qb["passing_touchdowns"],
+                           "interceptions": totals["ints"] - qb["interceptions"], "sacks": totals["sacks"] - qb["sacks"]})
     for stats in out.values():
         for name in ("receptions", "receiving_yards", "receiving_touchdowns", "pass_attempts", "completions", "passing_yards",
                      "passing_touchdowns", "interceptions", "sacks"):
