@@ -147,8 +147,8 @@ Score PIT dispersion of the totals; without the draw they should come out too na
 
 - **Drive model (#3):** only if live or in-game states become a goal. For pregame ranges, tests 1–2 show first
   whether any engine-style model adds anything over analogs.
-- **Sequence model (#4):** tested here (`../sequence/README.md`).
+- **Sequence model (#4):** tested here (`../sequence/README.md`), twice: plain, and with a learned per-game latent.
   - Its means and in-game dependence are good, but its marginals are too narrow: +1.5% CRPS vs B.
-  - Its next step, a learned per-game latent effect, runs on CPU and doesn't need the engine.
+  - Its spread CRPS beats B, but its ranges stay too narrow even in-sample. Best use: a centering signal for B's team layer.
 - **Low-rank or Gaussian team layers (#2, #5):** lost to copying real games here (`README.md`, round 2).
   Don't build a hierarchical model's team layer that way.

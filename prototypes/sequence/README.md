@@ -103,20 +103,65 @@ It is worse on QB × receiver pairs, because B's split is independent of the seq
 sequence model's team layer and B's analog team layer are about equally good. Neither one's player layer
 improves the other.
 
+## Round 2: a learned per-team-game latent effect
+
+`model.py --latent 8` adds a variational random effect: 8 numbers per team-game, fed to every event as the
+offense's and the defense's latent.
+- **Training:** a bidirectional GRU encoder infers each team's latent from the whole game (KL to N(0, I), weight
+  annealed to 1 over 5 epochs; the best epoch is chosen by the full ELBO).
+- **Simulation:** both teams' latents are drawn from the prior, once per game (`simulate.py` does this whenever
+  the model has one).
+
+**Training:** validation loss per event falls from 6.730 to 6.660, at about 2.5 nats of latent information per
+team-game. Nearly all of the gain is in one head: whether QB1 threw (0.26 → 0.07). The latent learned "did the
+starter play the whole game". Type, target and clock losses barely move, and yards not at all.
+
+**Results (same 451 games):**
+
+| | Points CRPS | Spread CRPS | Total CRPS | Mean \|log dispersion\| | Mean \|real gap\| | All outcomes CRPS vs B |
+|---|---|---|---|---|---|---|
+| B | 5.426 | 7.464 | 7.794 | **0.044** | 0.044 | — |
+| Sequence | 5.402 | 7.397 | **7.793** | 0.094 | **0.038** | +1.52% ± 0.65% |
+| Sequence + latent | **5.401** | **7.353** | 7.834 | 0.088 | 0.039 | +1.84% ± 0.69% |
+
+A no-skill spread forecast scores 7.883: every game N(+1.7, 14.2), fit on 2015–24.
+
+- **Spread:** the latent model's spread CRPS beats B by 0.111 ± 0.082 (95%, paired by game). That is the one
+  clear win for the sequence approach. Its mean margins are closer to the results (RMSE 13.06 vs B's 13.24), even
+  though its margin distributions are narrower (SD 12.4 vs 13.6).
+- **Width is unchanged:**
+  - within-matchup SD of team pass attempts: 7.1 with the latent, 7.2 without;
+  - dispersion on receptions and passing volume: still 1.10–1.19;
+  - overall the latent is +0.31% ± 0.19% worse than the plain sequence model.
+- **In-sample check:** simulating 2019, a training season, is just as narrow (`results/insample2019_*`, mean
+  |log dispersion| 0.129, 80% coverage 70–75%). So the narrowness is not an out-of-sample effect. Even on games it
+  was trained on, the model produces games that vary less than real ones.
+
+**Why:** fitting play by play rewards getting each play right given the true history. The game-level
+persistence that makes real games vary (a pass-heavy day, a hot receiver) is worth little log loss per play, so
+the GRU learns only a weak reaction to history. Free-running games then look like near-independent plays around
+the pregame means. The latent had a channel for that persistence, but under the ELBO's KL cost it spent its
+capacity on the one large effect (QB identity) and ignored the small, spread-out ones.
+
 ## Verdict
 
-The approach has legs, but this version is not ready to replace B:
-- It learns means and most of the in-game dependence (QB × receivers, rushing × score) with nothing added by
-  hand.
-- It loses on marginal width, by about 1.5% CRPS.
+- **What it is good at:**
+  - centering: spread CRPS beats B, with closer mean margins and player means;
+  - in-game dependence: QB × receivers and rushing × score come out right with nothing added by hand.
+- **Where it loses:** width. Neither pregame context noise nor a learned latent fixes it. This is structural to
+  per-play likelihood training at this data size (about 2,900 training games), not a tuning problem.
 
-The fix most likely to work is a **per-team-game latent effect learned in training**: a random effect, as in the
-repo's GLMM, entered as an extra input the model can't see in advance. At simulation, draw it from its fitted
-distribution, once per game. That gives the model a channel for "this was a big passing day" that persists
-across plays. Teacher-forced training on about 2,900 games evidently doesn't build that persistence into the
-GRU state on its own.
+**Options, in order of value for the cost:**
+1. **Use it as a team-layer centering signal, not a full simulator.** Its mean margin and total per game can
+   replace or average with B's pregame means. B's analog residuals then supply the width. This keeps the
+   sequence model's spread advantage and B's calibration.
+2. **Explicit game effects with calibrated variance.** Draw per-game offsets for pass/run choice, target logits
+   and yards logits, sized by method of moments so game-level variance matches the data, as the repo's GLMM and
+   `../topdown/calibrate.py` do. This works, but it rebuilds the play engine's design and gives up what was new
+   here: learning the dependence instead of specifying it.
+3. **Sequence-level training.** Fine-tune on whole simulated games against game-level targets (for example a
+   CRPS or moment-matching loss on box-score totals). This is the principled fix for the width. It is a research
+   project, not a quick test.
 
-Second-order fixes:
-- two-point tries and a season-specific XP rate (the −1 point bias);
-- timeouts and the two-minute warning in the state (game-script pairs);
-- training through 2024 before testing 2026 (this model stopped at 2023, while B's 2026 runs use 2025).
+Smaller fixes, if it is pursued: two-point tries and a season-specific XP rate (points run about 1 low),
+timeouts and the two-minute warning in the state, and training through 2024 before testing 2026.

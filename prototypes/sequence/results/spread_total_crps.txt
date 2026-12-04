@@ -1,0 +1,5 @@
+B: games 451  spread CRPS 7.464  total CRPS 7.794  spread disp 1.014  total disp 1.035  sim margin SD 13.58  sim total SD 13.63  margin RMSE of mean 13.24
+seq: games 451  spread CRPS 7.397  total CRPS 7.793  spread disp 1.071  total disp 1.057  sim margin SD 12.35  sim total SD 12.70  margin RMSE of mean 13.12
+lat: games 451  spread CRPS 7.353  total CRPS 7.834  spread disp 1.064  total disp 1.048  sim margin SD 12.41  sim total SD 12.78  margin RMSE of mean 13.06
+seq - B spread_crps: -0.067 ± 0.085 (95%, 451 games)
+seq - B total_crps: -0.001 ± 0.137 (95%, 451 games)
