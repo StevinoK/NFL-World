@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import modal
@@ -26,8 +27,23 @@ WORKER_FILES = (
 for name in WORKER_FILES:
     image = image.add_local_file(str(ROOT / name), f"/root/nflsim/{name}")
 
+# Loaded when a container starts, before it takes any input. Modal stops a cancelled input by raising inside it; if
+# that lands in a first `import torch`, the container is left with half-loaded modules and fails every later chunk.
+with image.imports():
+    import torch  # noqa: F401
+    from nflsim.remote import worker as _worker  # noqa: F401
+
+CUT_SHORT_IMPORT = "partially initialized module"
+
 
 @app.function(name="simulate_chunk", image=image, cpu=1.0, memory=4096, timeout=1800, retries=1, scaledown_window=300, volumes={"/artifacts": artifact_mount(artifact_volume)})
 def simulate_chunk(task):
-    from nflsim.remote.worker import simulate_chunk as worker
-    return worker({**task, "data_dir": str(Path("/artifacts/bundles") / task["bundle_hash"] / "runtime")})
+    try:
+        from nflsim.remote.worker import simulate_chunk as worker
+        return worker({**task, "data_dir": str(Path("/artifacts/bundles") / task["bundle_hash"] / "runtime")})
+    except (AttributeError, ImportError, RuntimeError) as error:
+        if CUT_SHORT_IMPORT in str(error) or "TORCH_LIBRARY" in str(error):
+            # An import in this container was cut short. End the container so Modal retries the chunk on a fresh one.
+            print(f"Container has a cut-short import ({error}); exiting so it is replaced", flush=True)
+            os._exit(1)
+        raise
