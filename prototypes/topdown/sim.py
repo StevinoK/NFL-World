@@ -26,8 +26,10 @@ import numpy as np
 import pandas as pd
 from scipy.special import gammaln
 
+import calibrate as cal
 import data as d
 import estimates as e
+import team_layer as tl
 
 SLOT_LIMITS = {"QB": 1, "RB": 3, "WR": 4, "TE": 3}
 OTHER = "RB9"  # unslotted players; joint_outcomes counts it in team rushing totals and tracks nothing else
@@ -151,21 +153,32 @@ def split_yards(selected, owner, scale, shape, total, rng):
 
 
 def dirichlet_multinomial(total, shares, alpha, rng):
-    """shares: (S, n) or (n,). Returns (S, n) counts."""
+    """shares: (S, n) or (n,); alpha: scalar or (n,) concentration per player. Returns (S, n) counts.
+
+    Each player's weight is Gamma(alpha_i p_i, 1/alpha_i): mean p_i and variance p_i / alpha_i, so a player's
+    expected share stays p_i whatever the other players' concentrations (with one alpha this is a Dirichlet)."""
     shares = np.broadcast_to(shares, (len(total), shares.shape[-1]))
-    p = rng.gamma(np.maximum(alpha * shares, 1e-6))
+    alpha = np.broadcast_to(np.asarray(alpha, dtype=float), (shares.shape[-1],))
+    p = rng.gamma(np.maximum(alpha * shares, 1e-6), 1.0 / alpha)
     p = p / p.sum(1, keepdims=True)
     return rng.multinomial(total.astype(np.int64), p)
 
 
 # ---------------------------------------------------------------- one team in one game
 
+def alpha_vector(slot_rows, constants, kind):
+    """Concentration per player (slot-specific when fitted, else the pooled one) plus the pooled one for 'other'."""
+    pooled = constants[f"alpha_{kind}"]
+    by_slot = constants.get("slot_alpha", {}).get(kind, {})
+    return np.append([by_slot.get(slot, pooled) for slot in slot_rows.slot], pooled)
+
+
 def simulate_team(totals, qb_share, team_slots, constants, rng):
     """totals: dict of (S,) arrays of team stats; returns a dict slot -> dict of (S,) player stats."""
     S = len(qb_share)
     receivers = team_slots[team_slots.position.ne("QB")]
     target_p = share_vectors(receivers, constants["other_targets"], "target_share")
-    targets = dirichlet_multinomial(totals["targets"], target_p, constants["alpha_targets"], rng)
+    targets = dirichlet_multinomial(totals["targets"], target_p, alpha_vector(receivers, constants, "targets"), rng)
     n_rec = len(receivers) + 1
     owner, valid = expand(targets)
     catch = receivers.catch_rate.to_numpy(float).clip(0.05, 0.95)
@@ -185,7 +198,7 @@ def simulate_team(totals, qb_share, team_slots, constants, rng):
     if has_qb:
         carry_p[:, -1] += carry_p[:, 0] * (1 - qb_share)
         carry_p[:, 0] *= qb_share
-    carries = dirichlet_multinomial(totals["rush_att"], carry_p, constants["alpha_carries"], rng)
+    carries = dirichlet_multinomial(totals["rush_att"], carry_p, alpha_vector(rushers, constants, "carries"), rng)
     n_rush = len(rushers) + 1
     owner, valid = expand(carries)
     rush_td = pick(owner, valid, np.append(rushers.td_per_carry.to_numpy(float), 0.02).clip(1e-3, None), totals["rush_td"], rng)
@@ -250,7 +263,8 @@ def analog_features(games):
     return np.column_stack([margin / 7.0, total / 10.0])
 
 
-def run(data_dir, season, weeks, sims, out_dir, k_analogs=250, seed=0, first_history=2017, overrides=None):
+def run(data_dir, season, weeks, sims, out_dir, k_analogs=250, seed=0, first_history=2017, overrides=None,
+        allocation="pooled", team_layer="analog", factors=3):
     data_dir, out_dir = Path(data_dir), Path(out_dir)
     seasons = range(first_history - 1, season + 1)
     rows = d.plays(d.load_pbp(data_dir, seasons))
@@ -264,6 +278,11 @@ def run(data_dir, season, weeks, sims, out_dir, k_analogs=250, seed=0, first_his
     fit_teams = teams[teams.season.isin(train_seasons[-3:])]
     fit_slots = slots(roster, roles, fit_teams)
     constants = fit_constants(rows, teams, players, fit_slots, train_seasons[-3:])
+    if allocation == "slot":
+        tagged = cal.tagged_slots(fit_slots, players, teams, constants["other_targets"], constants["other_carries"])
+        constants["slot_alpha"] = cal.slot_concentrations(tagged)
+        constants["gamma_rec"], constants["gamma_rec_grid"] = cal.yards_shape(tagged, "rec", ["WR1", "WR2", "TE1", "RB1"])
+        constants["gamma_carry"], constants["gamma_carry_grid"] = cal.yards_shape(tagged, "carry", ["RB1", "QB1"])
     for key, factor in (overrides or {}).items():  # multiplies a fitted constant, for sensitivity tests
         constants[key] = constants[key] * factor
 
@@ -276,6 +295,13 @@ def run(data_dir, season, weeks, sims, out_dir, k_analogs=250, seed=0, first_his
     raw = out_dir / "raw_games"
     raw.mkdir(parents=True, exist_ok=True)
     features = analog_features(games)
+    ratios = tl.ratio_matrix(games)
+    layer = None
+    if team_layer != "analog":
+        train_rows = np.flatnonzero((games.season < season).to_numpy())
+        layer = tl.GaussianLayer(ratios[train_rows], factors=None if team_layer == "copula" else factors, seed=seed)
+        constants["team_layer"] = {"kind": team_layer, "factors": None if team_layer == "copula" else factors,
+                                   "explained": layer.explained}
     results = []
     for week, week_games in targets.groupby("week"):
         player_frames, score_frames = [], []
@@ -285,17 +311,21 @@ def run(data_dir, season, weeks, sims, out_dir, k_analogs=250, seed=0, first_his
             here = features[game.Index]
             distance = np.sqrt(((features[pool_index] - here) ** 2).sum(1))
             nearest = pool_index[np.argsort(distance)[:k_analogs]]
-            chosen = games.iloc[rng.choice(nearest, size=sims)]
+            if layer is None:
+                draw = ratios[rng.choice(nearest, size=sims)]
+            else:
+                draw = layer.sample(ratios[nearest], sims, rng)
+            sampled = dict(zip(tl.COLUMNS, draw.T))
             simulation = np.arange(sims)
             side_points = {}
             for side in ("home", "away"):
                 mu = {stat: getattr(game, f"{side}_mu_{stat}") for stat in d.TEAM_STATS}
-                ratio = {stat: (chosen[f"{side}_{stat}"] / chosen[f"{side}_mu_{stat}"]).to_numpy(float) for stat in d.TEAM_STATS}
+                ratio = {stat: sampled[f"{side}_{stat}"] for stat in d.TEAM_STATS}
                 totals = team_totals(mu, ratio, rng)
                 side_points[side] = totals["points"]
                 team = getattr(game, f"{side}_team")
                 team_slots = test_slots[(test_slots.game_id == game.game_id) & (test_slots.team == team)]
-                stats = simulate_team(totals, chosen[f"{side}_qb1_share"].to_numpy(float), team_slots, constants, rng)
+                stats = simulate_team(totals, sampled[f"{side}_qb1_share"], team_slots, constants, rng)
                 for slot, values in stats.items():
                     frame = pd.DataFrame({k: v for k, v in values.items() if k != "player_id"})
                     frame.insert(0, "player_id", values["player_id"])
@@ -313,7 +343,8 @@ def run(data_dir, season, weeks, sims, out_dir, k_analogs=250, seed=0, first_his
         pd.concat(player_frames, ignore_index=True).round(2).to_csv(raw / f"{name}_players.csv", index=False)
         pd.concat(score_frames, ignore_index=True).to_csv(raw / f"{name}.csv", index=False)
     pd.DataFrame(results).to_csv(out_dir / "backtest_2025_results.csv", index=False)
-    (out_dir / "constants.json").write_text(json.dumps({"season": season, "weeks": list(map(int, weeks)), "sims": sims, "k_analogs": k_analogs, "overrides": overrides or {}, **constants}, indent=1))
+    (out_dir / "constants.json").write_text(json.dumps({"season": season, "weeks": list(map(int, weeks)), "sims": sims, "k_analogs": k_analogs, "overrides": overrides or {},
+                                                          "allocation": allocation, **constants}, indent=1))
     return constants
 
 
@@ -327,11 +358,17 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--scale", action="append", default=[], help="constant=factor, e.g. alpha_targets=2 (sensitivity tests)")
+    parser.add_argument("--allocation", choices=["pooled", "slot"], default="pooled",
+                        help="pooled: one Dirichlet concentration and moment-fit gamma shapes; slot: per-slot concentrations and calibrated yards noise")
+    parser.add_argument("--team-layer", choices=["analog", "copula", "factor"], default="analog",
+                        help="analog: copy a nearby game's ratios; copula/factor: Gaussian dependence (full or low-rank) on the nearby games' marginals")
+    parser.add_argument("--factors", type=int, default=3)
     args = parser.parse_args()
     overrides = {key: float(value) for key, value in (item.split("=") for item in args.scale)}
     first, last = (int(x) for x in args.weeks.split("-")) if "-" in args.weeks else (int(args.weeks),) * 2
-    constants = run(args.data, args.season, range(first, last + 1), args.sims, args.output, args.analogs, args.seed, overrides=overrides)
-    print(json.dumps({k: v for k, v in constants.items() if not k.endswith("loglik")}, indent=1))
+    constants = run(args.data, args.season, range(first, last + 1), args.sims, args.output, args.analogs, args.seed, overrides=overrides,
+                    allocation=args.allocation, team_layer=args.team_layer, factors=args.factors)
+    print(json.dumps({k: v for k, v in constants.items() if not k.endswith(("loglik", "grid"))}, indent=1))
 
 
 if __name__ == "__main__":
