@@ -29,6 +29,7 @@ TRAIN_SEASONS, VALID_SEASONS = range(2013, 2024), [2024]
 T = {t: i for i, t in enumerate(TYPES)}
 WHO_TYPES = [T["run"], T["scramble"], T["kneel"], T["pass"]]
 QB_TYPES = [T["pass"], T["sack"], T["spike"]]
+SCRIMMAGE = [T["run"], T["scramble"], T["kneel"], T["pass"]]
 RESULT_TYPES = [T["pass"], T["run"], T["scramble"], T["kneel"], T["sack"], T["fg"], T["punt"]]
 
 
@@ -96,7 +97,8 @@ def game_tensors(events, context):
         games.append({"game_id": game_id, "season": int(ev.season.iat[0]), "ctx": off, "dctx": dfn, "state": state, "prev": prev,
                       "type": ev.type.to_numpy(np.int64), "who": ev.who.to_numpy(np.int64), "qb": ev.qb1_threw.to_numpy(np.int64),
                       "res": ev.result.to_numpy(np.int64), "yards": (ev.yards.to_numpy() - YARDS_MIN).astype(np.int64),
-                      "has_yards": ev.has_yards.to_numpy(np.float32), "clock": ev.clock_bin.to_numpy(np.int64)})
+                      "has_yards": ev.has_yards.to_numpy(np.float32), "clock": ev.clock_bin.to_numpy(np.int64),
+                      "censored": (ev.has_yards.eq(1) & ev.yards.eq(ev.yardline) & ev.type.isin(SCRIMMAGE)).to_numpy(np.float32)})
     return games
 
 
@@ -109,8 +111,8 @@ def batch(games):
         for i, g in enumerate(games):
             array[i, :len(g[key])] = g[key]
         out[key] = torch.from_numpy(array)
-    for key in ("type", "who", "qb", "res", "yards", "clock", "has_yards"):
-        array = np.zeros((n, length), np.float32 if key == "has_yards" else np.int64)
+    for key in ("type", "who", "qb", "res", "yards", "clock", "has_yards", "censored"):
+        array = np.zeros((n, length), np.float32 if key in ("has_yards", "censored") else np.int64)
         for i, g in enumerate(games):
             array[i, :len(g[key])] = g[key]
         out[key] = torch.from_numpy(array)
@@ -130,13 +132,20 @@ def losses(net, b):
         values = ce(out[name].reshape(-1, out[name].shape[-1]), target.reshape(-1), reduction="none").reshape(target.shape)
         weight = weight * mask
         return (values * weight).sum() / weight.sum().clamp(min=1), weight.sum()
+    # Yards to the goal line are censored: a TD means the gain was at least the yardline.
+    log_p = torch.log_softmax(out["yards"], -1)
+    tail = torch.logcumsumexp(log_p.flip(-1), -1).flip(-1)
+    target = b["yards"].unsqueeze(-1)
+    yards_nll = -torch.where(b["censored"].unsqueeze(-1) > 0, tail.gather(-1, target), log_p.gather(-1, target)).squeeze(-1)
+    yards_weight = b["has_yards"] * mask
+    yards_part = ((yards_nll * yards_weight).sum() / yards_weight.sum().clamp(min=1), yards_weight.sum())
     isin = lambda kinds: torch.isin(kind, torch.tensor(kinds)).float()
     parts = {"type": masked("type", kind, torch.ones_like(mask)), "who": masked("who", b["who"], isin(WHO_TYPES)),
              "qb": masked("qb", b["qb"], isin(QB_TYPES)), "res": masked("res", b["res"], isin(RESULT_TYPES)),
-             "yards": masked("yards", b["yards"], b["has_yards"]), "clock": masked("clock", b["clock"], torch.ones_like(mask))}
+             "yards": yards_part, "clock": masked("clock", b["clock"], torch.ones_like(mask))}
     # Sum of per-event log losses: every head weighted by how often it is used.
     total = sum(value * count for value, count in parts.values()) / mask.sum()
-    return total, {name: float(value) for name, (value, _) in parts.items()}
+    return total, {name: float(value.detach()) for name, (value, _) in parts.items()}
 
 
 def main():
