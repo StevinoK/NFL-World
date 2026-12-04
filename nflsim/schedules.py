@@ -12,7 +12,6 @@ import time
 from typing import Iterable
 
 import pandas as pd
-import requests
 
 SOURCES = (
     "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv",
@@ -26,6 +25,8 @@ def all_games() -> pd.DataFrame:
     """Every game since 1999, downloaded at most once per CACHE_SECONDS."""
     if _cache and time.time() - _cache["at"] < CACHE_SECONDS:
         return _cache["frame"]
+    import requests  # here, not at the top: the Modal worker imports this module but never downloads, and has no requests
+
     errors = []
     for url in SOURCES:
         try:

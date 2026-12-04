@@ -10,15 +10,18 @@ app = modal.App(APP_NAME, include_source=False)
 artifact_volume = modal.Volume.from_name(VOLUME_NAME)
 image = modal.Image.debian_slim(python_version="3.11").pip_install_from_requirements(str(REPO / "requirements-modal.txt"))
 image = image.pip_install("torch==2.8.0", index_url="https://download.pytorch.org/whl/cpu")
-# Top-level import closure of nflsim.remote.worker (recompute after changing its imports).
+# Import closure of nflsim.remote.worker, imports inside functions included; test_modal_worker_files checks it.
 WORKER_FILES = (
-    "__init__.py", "paths.py", "bundle.py", "configuration.py", "semantics.py",
+    "__init__.py", "paths.py", "bundle.py", "configuration.py", "schedules.py", "semantics.py",
     "engine/__init__.py", "engine/artifact_check.py", "engine/batching.py", "engine/cascade_trainer.py", "engine/defaults.py",
-    "engine/fast_inputs.py", "engine/game_effects.py",
+    "engine/fast_inputs.py", "engine/game_effects.py", "engine/injected_inputs.py", "engine/rules.py",
     "engine/fantasy.py", "engine/model_architecture.py", "engine/ngmm_model.py", "engine/simulation_runtime.py",
-    "features/__init__.py", "features/bayesian_history.py", "features/player_value.py", "features/weather.py",
+    "features/__init__.py", "features/bayesian_history.py", "features/builder.py", "features/goal_line.py",
+    "features/player_value.py", "features/pregame_tables.py", "features/weather.py",
     "remote/__init__.py", "remote/modal_app.py", "remote/modal_compat.py", "remote/worker.py",
-    "ridge/__init__.py", "ridge/metrics.py", "sim/__init__.py", "sim/runtime.py",
+    "ridge/__init__.py", "ridge/metrics.py", "sim/__init__.py", "sim/runtime.py", "sim/strength_draws.py",
+    # Settings the engine reads with no fallback: timeouts (bundles that take them as inputs), overtime and kneels.
+    "config/timeouts.json", "config/clock_fixes.json",
 )
 for name in WORKER_FILES:
     image = image.add_local_file(str(ROOT / name), f"/root/nflsim/{name}")
