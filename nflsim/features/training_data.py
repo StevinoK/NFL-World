@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 
 from nflsim.engine.cascade_model_training import _filter_non_meaningful_games
+from nflsim.engine.injected_inputs import RUN_LANES, add_training_columns
 from nflsim.configuration import MODEL_CONTEXT, V2_MODEL_CONTEXT, context_columns
 from nflsim.features.builder import canonicalize_teams
 from nflsim.features.slots import USAGE_COLUMNS, rank_slots
@@ -91,6 +92,8 @@ def prepare_frame(pbp, players, teams, semantics=None, seasons=(2017, 2024)):
     pbp = _filter_non_meaningful_games(pbp)
     pbp = pbp.sort_values(["game_id", "play_id"])
     pbp["elapsed_time"] = pbp.groupby("game_id").game_seconds_remaining.diff(-1)
+    pbp["followed_by_stoppage"] = followed_by_stoppage(pbp)
+    pbp = add_training_columns(pbp)  # situation and derived inputs a refit can add (nflsim.engine.injected_inputs)
     pbp["net_yards"] = pbp.kick_distance-pbp.return_yards
     def attach(table, key, left, columns):
         nonlocal pbp
@@ -193,6 +196,17 @@ def special_teams_rows(model, frame):
     return rows, target
 
 
+def followed_by_stoppage(pbp):
+    """Whether the next row of the game is a timeout or the two-minute warning, which stopped this play's clock
+    (``pbp`` sorted by game and play). Unknown (False) without the timeout and description columns."""
+    stoppage = pd.Series(False, index=pbp.index)
+    if "timeout" in pbp:
+        stoppage |= pbp["timeout"].eq(1)
+    if "desc" in pbp:
+        stoppage |= pbp["desc"].astype("string").str.contains("two-minute warning", case=False, na=False).astype(bool)
+    return stoppage.groupby(pbp["game_id"]).shift(-1, fill_value=False).astype(bool)
+
+
 def classify(frame):
     return np.select([frame.incomplete_pass.eq(1), frame.complete_pass.eq(1), frame.rush_attempt.eq(1), frame.sack.eq(1), frame.punt_attempt.eq(1), frame.interception.eq(1), frame.field_goal_attempt.eq(1)], ["incomplete_pass", "complete_pass", "rush", "sack", "punt", "interception", "field_goal_attempt"], "other")
 
@@ -200,15 +214,26 @@ def classify(frame):
 # Trained on throws only and read as P(outcome | throw): a sack or scramble has no air yards, and filling
 # them in would teach the network that passes near the average depth are never caught.
 ATTEMPT_MODELS = {"comp", "int"}
+# One model per dropback stage in place of sack/scramble and comp/int (fit_minimal --dropback-models).
+DROPBACK_MODELS = {"dropback": ("sack", ["sack", "scramble", "throw"]),
+                   "throw": ("comp", ["complete", "incomplete", "interception"])}
 
 
-def model_frame(model, pbp, players, roster, semantics=None):
+def model_frame(model, pbp, players, roster, semantics=None, time_without_stoppages=False):
     """Exclude nonfinite required ridge context after model-specific play selection.
 
     Legacy standalone frames without any ridge columns retain their old contract.
     Prepared ridge frames always carry the configured context columns, even when
     a sparse target is unavailable throughout the supplied history.
     """
+    if model == "run_location":
+        # The rush model's rows (non-scramble runs with the carrier's stats), labelled by lane where charted.
+        frame, _ = model_frame("rush", pbp, players, roster, semantics)
+        if "run_lane" not in frame:
+            raise ValueError("run_location needs run_lane (prepare the frame again)")
+        keep = frame.run_lane.isin(RUN_LANES).to_numpy()
+        frame = frame.loc[keep].reset_index(drop=True)
+        return frame, frame.run_lane.astype(str)
     frame, players, roster = [canonicalize_teams(table) for table in (pbp, players, roster)]
     missing_weather = set(WEATHER_COLUMNS) - set(frame)
     if missing_weather:
@@ -224,6 +249,14 @@ def model_frame(model, pbp, players, roster, semantics=None):
         if model in ATTEMPT_MODELS:
             frame = frame[frame.air_yards.notna() & ~flag("sack") & ~flag("qb_scramble")]
         target = frame[binary[model]].fillna(0).astype(int)
+    elif model in DROPBACK_MODELS:
+        frame = frame[flag("qb_dropback")]
+        if model == "throw":
+            frame = frame[frame.air_yards.notna() & ~flag("sack") & ~flag("qb_scramble")]
+            labels = np.select([flag("complete_pass"), flag("interception")], ["complete", "interception"], "incomplete")
+        else:
+            labels = np.select([flag("sack"), flag("qb_scramble")], ["sack", "scramble"], "throw")
+        target = pd.Series(labels, index=frame.index)
     elif model == "play":
         frame["label"] = np.select([flag("qb_dropback"), flag("rush"), flag("punt_attempt"), flag("field_goal_attempt")], ["pass", "rush", "punt", "kick"], "other")
         frame = frame[frame.label.ne("other")]
@@ -267,7 +300,14 @@ def model_frame(model, pbp, players, roster, semantics=None):
         if "elapsed_time" not in frame:
             raise ValueError("time training requires original prepared elapsed_time column")
         ordinary = frame.penalty.eq(0) & ~frame.play_type.isin(["no_play", "kickoff"])
-        frame = frame[(ordinary | no_play) & frame.elapsed_time.between(1, 120)]
+        keep = (ordinary | no_play) & frame.elapsed_time.between(1, 120)
+        if time_without_stoppages:
+            # Runoff when nobody stopped the clock; the simulator then calls timeouts and the two-minute warning
+            # itself (NFLSIM_TIMEOUTS), so they aren't counted twice.
+            if "followed_by_stoppage" not in frame:
+                raise ValueError("time_without_stoppages needs a prepared frame with followed_by_stoppage; prepare it again")
+            keep &= ~frame.followed_by_stoppage.astype(bool)
+        frame = frame[keep]
         target = frame.elapsed_time
     elif model == "fumble":
         frame["play_outcome"] = np.select([flag("pass_attempt") & flag("sack"), flag("pass_attempt") & flag("complete_pass"), flag("rush_attempt")], ["sack", "completion", "run"], "other")
@@ -298,6 +338,9 @@ def model_frame(model, pbp, players, roster, semantics=None):
         target = target.iloc[np.flatnonzero(eligible.to_numpy())]
         frame = frame.loc[eligible]
     frame = frame.reset_index(drop=True)
+    if "run_lane" in frame:
+        # Uncharted runs carry pandas NA, which the input encoder can't mix with strings: name them.
+        frame["run_lane"] = frame.run_lane.where(frame.run_lane.isin(RUN_LANES), "unknown").astype(str)
     if diagnostics is not None:
         frame.attrs["ridge_context_eligibility"] = diagnostics
     return frame, pd.Series(target.to_numpy())

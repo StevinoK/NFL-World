@@ -4,6 +4,7 @@ import argparse
 import copy
 import html.parser
 import json
+import shutil
 from pathlib import Path
 
 import joblib
@@ -17,8 +18,8 @@ from nflsim.paths import ROOT, digest, output_dir, write_json
 from nflsim.semantics import ISOLATED_MU_CONTEXT_V2
 from nflsim.features.goal_line import GOAL_CAPPED_MODELS, GOAL_LINE_COLUMNS, with_goal_line_inputs
 from nflsim.features.weather import WEATHER_COLUMNS as WEATHER_FRAME_COLUMNS
-from nflsim.features.training_data import ATTEMPT_MODELS, model_frame, prepare_frame
-from nflsim.models.train import cascade_metric_record, fit_network
+from nflsim.features.training_data import ATTEMPT_MODELS, DROPBACK_MODELS, model_frame, prepare_frame
+from nflsim.models.train import HOLDOUT_FOLDS, cascade_metric_record, fit_network
 from nflsim.configuration import TARGETS_BY_NAME, V2_MODEL_CONTEXT
 from nflsim.engine.simulation_runtime import SimulationRuntime
 
@@ -54,6 +55,42 @@ NOISY_COLUMNS = {"deep_cpoe_allowed", "cpoe_deep", "ridge_cpoe_deep_venue_effect
 
 
 DROPPED_INPUTS_FILE = "dropped_inputs.json"
+ADDED_INPUTS_FILE = "added_inputs.json"
+
+
+def apply_added_inputs(specs: dict, added: dict[str, list[str]]) -> dict:
+    """Add each model's extra inputs (from the prepared frame; the simulator supplies them by name, see
+    nflsim.engine.injected_inputs)."""
+    from nflsim.engine.injected_inputs import injectable
+    unknown = set(added) - set(specs)
+    if unknown:
+        raise ValueError(f"Added inputs name unknown models: {sorted(unknown)}")
+    result = copy.deepcopy(specs)
+    for model, columns in added.items():
+        spec = result[model]
+        new = [column for column in columns if column not in spec["columns"]]
+        unsupported = sorted(set(new) - set(injectable(new)))
+        if unsupported:
+            raise ValueError(f"{model}: the simulator can't supply added inputs {unsupported}")
+        spec["columns"] = list(dict.fromkeys([*spec["columns"], *columns]))
+    return result
+
+
+PREGAME_TABLES_FILE = "pregame_tables.csv"
+
+
+def with_refit_tables(prepared: pd.DataFrame, directory: Path) -> pd.DataFrame:
+    """The prepared frame with the refit's pregame tables joined, when the refit was made with them."""
+    path = Path(directory) / PREGAME_TABLES_FILE
+    if not path.is_file():
+        return prepared
+    from nflsim.features.pregame_tables import attach_pregame_tables, with_lane_ratings
+    return with_lane_ratings(attach_pregame_tables(prepared, pd.read_csv(path)))
+
+
+def load_added_inputs(directory: Path) -> dict[str, list[str]]:
+    path = Path(directory) / ADDED_INPUTS_FILE
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
 
 def apply_dropped_inputs(specs: dict, dropped: dict[str, list[str]]) -> dict:
@@ -212,6 +249,41 @@ def game_effects_specs(specs: dict, model_manifest: dict) -> dict:
     return result
 
 
+def dropback_specs(specs: dict) -> dict:
+    """Specs for the dropback (sack, scramble or throw) and throw (complete, incomplete or interception) models: the
+    sack and completion models' inputs and column groups, as 3-class flat networks."""
+    result = copy.deepcopy(specs)
+    for model, (source, labels) in DROPBACK_MODELS.items():
+        if source not in specs:
+            raise ValueError(f"{model} takes {source}'s inputs, and the refit has no {source} spec")
+        spec = copy.deepcopy(specs[source])
+        spec["prefix"] = model
+        sidecar = spec["sidecar"]
+        for key in ("row_scope", "goal_capped"):
+            sidecar.pop(key, None)
+        sidecar.update(kind="flat", artifact_prefix=model, model_name=model,
+                       dims={"input_dim": 0, "output_dim": len(labels), "class_labels": labels})
+        result[model] = spec
+    return result
+
+
+def run_location_specs(specs: dict) -> dict:
+    """The run-location model: the rush model's inputs and groups (less the goal-line inputs), as a flat network
+    over the seven lanes."""
+    from nflsim.engine.injected_inputs import RUN_LANES
+    if "rush" not in specs:
+        raise ValueError("run_location takes rush's inputs, and the refit has no rush spec")
+    result = copy.deepcopy(specs)
+    spec = copy.deepcopy(specs["rush"])
+    spec["prefix"] = "run_location"
+    spec["columns"] = [column for column in spec["columns"] if column not in GOAL_LINE_COLUMNS]
+    spec["sidecar"].pop("goal_capped", None)
+    spec["sidecar"].update(kind="flat", artifact_prefix="run_location", model_name="run_location",
+                           dims={"input_dim": 0, "output_dim": len(RUN_LANES), "class_labels": list(RUN_LANES)})
+    result["run_location"] = spec
+    return result
+
+
 def model_rows(model: str, spec: dict, prepared: pd.DataFrame, players: pd.DataFrame, roster: pd.DataFrame):
     """Rows, target and input columns for one model, built exactly as the refit trains them."""
     row_id = "__minimal_fit_row_id"
@@ -219,7 +291,8 @@ def model_rows(model: str, spec: dict, prepared: pd.DataFrame, players: pd.DataF
     prepared_for_model[row_id] = np.arange(len(prepared_for_model), dtype=np.int64)
     ridge_columns = [column for column in prepared_for_model if column.startswith("ridge_")]
     model_inputs = prepared_for_model.drop(columns=ridge_columns)
-    frame, target = model_frame(model, model_inputs, players, roster, semantics=None)
+    frame, target = model_frame(model, model_inputs, players, roster, semantics=None,
+                                time_without_stoppages=spec["sidecar"].get("row_scope") == "without_stoppages")
     if model in GOAL_CAPPED_MODELS:
         frame = with_goal_line_inputs(model, frame)
     if model == "play":
@@ -371,6 +444,26 @@ def main():
     parser.add_argument("--inputs", type=Path, default=INPUTS, help="Directory with pbp.parquet and roster.parquet")
     parser.add_argument("--dropped-inputs", type=Path,
                         help=f"JSON {{model: [inputs]}} to leave out; copied into the output as {DROPPED_INPUTS_FILE}")
+    parser.add_argument("--time-without-stoppages", action="store_true",
+                        help="Train the clock model on plays not followed by a timeout or the two-minute warning "
+                             "(needed for NFLSIM_TIMEOUTS)")
+    parser.add_argument("--added-inputs", type=Path,
+                        help=f"JSON {{model: [inputs]}} to add (situation, derived and pregame-table inputs the simulator "
+                             f"can supply); copied into the output as {ADDED_INPUTS_FILE}")
+    parser.add_argument("--pregame-tables", type=Path,
+                        help="pregame_tables.csv from nflsim.features.pregame_tables, for pg_* added inputs (copied into "
+                             f"the output as {PREGAME_TABLES_FILE})")
+    parser.add_argument("--dropback-models", action="store_true",
+                        help="Also train the dropback and throw models (with --models, name them); the simulator uses them "
+                             "in place of sack/scramble/comp/int when a bundle has both")
+    parser.add_argument("--run-location-model", action="store_true",
+                        help="Also train run_location (which of seven lanes a run goes to); add run_lane and "
+                             "pg_run_lane_off/def_ypc to rush with --added-inputs (and --pregame-tables) to use the lane")
+    parser.add_argument("--cross-fit", action="store_true",
+                        help="Train each network once per held-out fifth of games, plus once on every game for the bundle; "
+                             "game_effects rows --cross-fit then fits the effects on every game's out-of-fold logits")
+    parser.add_argument("--forward-validation", action="store_true",
+                        help="Stop early on the latest training season, then refit on all of them for that many epochs")
     parser.add_argument("--recency-decay", type=float,
                         help="Weight training plays by this factor per season before the latest (stored in each sidecar)")
     args = parser.parse_args()
@@ -382,17 +475,36 @@ def main():
             raise ValueError("Output already holds a different dropped-input list; use a fresh output directory")
         write_json(existing, dropped)
     dropped = load_dropped_inputs(output)
+    if args.added_inputs is not None:
+        added = json.loads(args.added_inputs.read_text(encoding="utf-8"))
+        existing = output / ADDED_INPUTS_FILE
+        if existing.is_file() and json.loads(existing.read_text(encoding="utf-8")) != added:
+            raise ValueError("Output already holds a different added-input list; use a fresh output directory")
+        write_json(existing, added)
+    added = load_added_inputs(output)
     model_manifest = json.loads((REFERENCE / "model_manifest.json").read_text())
     training_manifest = json.loads((REFERENCE / "training_manifest.json").read_text())
     selected = args.models or list(model_manifest["models"])
     specs = {model: reduced_spec(model, model_manifest["models"][model]) for model in model_manifest["models"]}
     if args.game_effects:
         specs = game_effects_specs(specs, model_manifest)
+    if args.dropback_models:
+        if not args.game_effects:
+            raise ValueError("--dropback-models needs --game-effects (flat sack and completion specs)")
+        specs = dropback_specs(specs)
+    if args.run_location_model:
+        specs = run_location_specs(specs)
     specs = apply_dropped_inputs(specs, dropped)
+    specs = apply_added_inputs(specs, added)
     specs = {model: specs[model] for model in (args.models or specs)}
     if args.recency_decay is not None:
         for spec in specs.values():
             spec["sidecar"]["recency_decay"] = float(args.recency_decay)
+    if args.forward_validation:
+        for spec in specs.values():
+            spec["sidecar"]["forward_validation"] = True
+    if args.time_without_stoppages and "time" in specs:
+        specs["time"]["sidecar"]["row_scope"] = "without_stoppages"
     if args.summary_only:
         summaries, comparison = [], []
         for model, spec in specs.items():
@@ -438,6 +550,9 @@ def main():
     pbp = pd.read_parquet(args.inputs / "pbp.parquet")
     roster = pd.read_parquet(args.inputs / "roster.parquet")
     prepared = prepare_frame(pbp, players, teams, ISOLATED_MU_CONTEXT_V2, seasons=tuple(args.seasons))
+    if args.pregame_tables is not None:
+        shutil.copy2(args.pregame_tables, output / PREGAME_TABLES_FILE)
+    prepared = with_refit_tables(prepared, output)
     summaries, comparison = [], []
     if args.resume:
         for model, spec in specs.items():
@@ -508,10 +623,29 @@ def main():
             metrics_for_json = cascade_metric_record(metrics)["metrics"]
             summaries.append({"model": model, "kind": kind, "evaluation": "validation", "new_metrics": metrics_for_json})
         else:
-            network, processor, probabilities, actual, classes, history, prior = fit_network(
-                reduced, target, columns, sidecar, args.epochs, args.seed,
-            )
             prefix = spec["prefix"]
+            if args.cross_fit:
+                # One network per held-out fold (its out-of-fold logits fit the game effects on every game), then the
+                # network the bundle uses, trained on every game. Metrics come from the out-of-fold predictions.
+                if kind not in {"flat", "corn"}:
+                    raise ValueError(f"{model}: --cross-fit supports flat and CORN networks only")
+                folds_out = []
+                for fold in range(HOLDOUT_FOLDS):
+                    fold_network, fold_processor, fold_probabilities, fold_actual, classes, _, _ = fit_network(
+                        reduced, target, columns, {**copy.deepcopy(sidecar), "holdout_fold": fold}, args.epochs, args.seed)
+                    torch.save(fold_network.state_dict(), output / f"{prefix}_fold{fold}_model.pt")
+                    joblib.dump(fold_processor, output / f"{prefix}_fold{fold}_preprocessor.pkl")
+                    folds_out.append((fold_probabilities, fold_actual))
+                    print(f"[fit] {model}: fold {fold} done", flush=True)
+                network, processor, _, _, classes, history, prior = fit_network(
+                    reduced, target, columns, {**sidecar, "holdout_fold": None}, args.epochs, args.seed)
+                probabilities = np.concatenate([item[0] for item in folds_out])
+                actual = np.concatenate([item[1] for item in folds_out])
+                sidecar["cross_fit_folds"] = HOLDOUT_FOLDS
+            else:
+                network, processor, probabilities, actual, classes, history, prior = fit_network(
+                    reduced, target, columns, sidecar, args.epochs, args.seed,
+                )
             torch_path = output / f"{prefix}_model.pt"
             torch.save(network.state_dict(), torch_path)
             joblib.dump(processor, output / f"{prefix}_preprocessor.pkl")
@@ -539,7 +673,7 @@ def main():
                 sidecar["row_scope"] = "attempts"
             write_json(output / f"{prefix}_arch.json", sidecar)
             metrics = metric_record(actual, probabilities, classes)
-            summaries.append({"model": model, "kind": kind, "evaluation": "test", "new_metrics": metrics,
+            summaries.append({"model": model, "kind": kind, "evaluation": "out_of_fold" if args.cross_fit else "test", "new_metrics": metrics,
                               "best_validation_loss": min((item.get("valid_loss", np.inf) for item in history), default=None)})
             record = test_comparison(model, kind, metrics)
             if record is not None:

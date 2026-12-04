@@ -5,6 +5,7 @@ An averaged opponent plays like no real team, so ratings come from real lineups.
 
 from __future__ import annotations
 
+from nflsim import schedules
 import argparse
 import json
 from dataclasses import dataclass
@@ -174,8 +175,8 @@ def _load_inputs(season: int, inputs_dir: Path | None = None):
     elif int(season) > max(seasons, default=0):
         import nfl_data_py as nfl
         from nflsim.features.weekly_refresh import attach_current_depth_order
-        schedule = canonicalize_teams(nfl.import_schedules([season]))
-        roster = nfl.import_weekly_rosters([season])
+        schedule = canonicalize_teams(schedules.import_schedules([season]))
+        roster = schedules.import_weekly_rosters([season])
         depth = nfl.import_depth_charts([season])
         schedule = schedule[schedule.game_type.eq("REG")].copy()
         schedule["game_date"] = pd.to_datetime(schedule.gameday, errors="coerce")
@@ -193,8 +194,8 @@ def _load_inputs(season: int, inputs_dir: Path | None = None):
         raise ValueError(f"Input snapshot has no schedule for historical season {season}; prepare that season's inputs first")
     else:
         import nfl_data_py as nfl
-        schedule = nfl.import_schedules([season])
-        roster = nfl.import_weekly_rosters([season])
+        schedule = schedules.import_schedules([season])
+        roster = schedules.import_weekly_rosters([season])
         depth = nfl.import_depth_charts([season])
     schedule, roster = canonicalize_teams(schedule), canonicalize_teams(roster)
     try:

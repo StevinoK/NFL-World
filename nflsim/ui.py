@@ -65,7 +65,14 @@ h3 {{ font-size: 1.05rem !important; font-weight: 600 !important; }}
 @media (max-width: 640px) {{
   .block-container, .stMainBlockContainer {{ padding: 3.25rem 0.9rem 3rem; }}
   [data-testid="stHeader"] {{ background: {CANVAS}; }}
-  .modebar-container {{ display: none !important; }}
+  /* Chart toolbars: only Reset axes, always shown (phones have no hover) and thumb-sized. */
+  .modebar-container .modebar-btn:not([data-val="reset"]),
+  .modebar-container .modebar-group:not(:has([data-val="reset"])) {{ display: none !important; }}
+  .modebar-container .modebar {{ opacity: 1 !important; }}
+  .modebar-container .modebar-group {{ background: rgba(255, 255, 255, 0.85) !important; border: 1px solid {BORDER};
+                                        border-radius: 6px; padding: 2px !important; }}
+  .modebar-container .modebar-btn[data-val="reset"] {{ padding: 6px !important; }}
+  .modebar-container .modebar-btn[data-val="reset"] svg {{ width: 20px !important; height: 20px !important; }}
   .nfl-header {{ flex-direction: column; align-items: flex-start; gap: 0.6rem; margin-bottom: 0.8rem; }}
   .nfl-header .meta {{ max-width: 100%; justify-content: flex-start; }}
   .nfl-header .title {{ font-size: 1.35rem; }}
@@ -111,7 +118,9 @@ def phone_scroll(key: str, min_width: int, container=None):
     """
     (container or st).markdown(
         f"<style>@media (max-width: 640px) {{ .st-key-{key} {{ overflow-x: auto; }}"
-        f" .st-key-{key} > div {{ min-width: {int(min_width)}px; }} }}</style>", unsafe_allow_html=True)
+        f" .st-key-{key} > div {{ min-width: {int(min_width)}px; }}"
+        # Reset axes at the chart's left edge, where the sideways scroll starts.
+        f" .st-key-{key} .modebar {{ left: 4px; right: auto !important; }} }}</style>", unsafe_allow_html=True)
     return (container or st).container(key=key)
 
 

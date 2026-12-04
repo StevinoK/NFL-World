@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from nflsim import schedules
 import json
 import shutil
 from datetime import datetime
@@ -190,12 +191,12 @@ def prepare_current_season_inputs(season: int, destination: Path) -> dict[str, P
 
     old_pbp, old_schedule, old_roster, old_snaps = [pd.read_parquet(path) for path in required]
     new_pbp = load_pbp_data([season], cache_path=ROOT / "artifacts/cache/pbp")
-    new_schedule = canonicalize_teams(nfl.import_schedules([season]))
+    new_schedule = canonicalize_teams(schedules.import_schedules([season]))
     new_schedule = new_schedule[new_schedule.game_type.eq("REG")].copy()
     new_schedule["game_date"] = new_schedule.gameday
     if "location" not in new_schedule:
         new_schedule["location"] = "Home"
-    new_roster = canonicalize_teams(nfl.import_weekly_rosters([season]).copy())
+    new_roster = canonicalize_teams(schedules.import_weekly_rosters([season]).copy())
     team_games = pd.concat([
         new_schedule[["game_id", "season", "week", "home_team"]].rename(columns={"home_team": "team"}),
         new_schedule[["game_id", "season", "week", "away_team"]].rename(columns={"away_team": "team"}),
@@ -325,6 +326,7 @@ def refresh_weekly_bundle(season: int, base_bundle: Path = ROOT / "artifacts/run
     """Download current-season data, generate future pregame features, and publish a new immutable bundle."""
     from nflsim.features.build import build_feature_tables
 
+    # Certificates for nflverse downloads: see nflsim/__init__.py.
     if int(season) != datetime.now().year:
         raise ValueError(f"Weekly refresh is limited to the active season ({datetime.now().year}); historical seasons stay frozen")
     base_bundle = Path(base_bundle).resolve()

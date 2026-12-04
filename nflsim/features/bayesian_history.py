@@ -12,6 +12,7 @@ The main changes are:
 
 from __future__ import annotations
 
+from nflsim import schedules
 import argparse
 import json
 from dataclasses import dataclass
@@ -205,7 +206,7 @@ class FutureContext:
 def _load_schedule_frame(seasons: list[int]) -> pd.DataFrame:
     for candidate in (seasons, seasons[:1]):
         try:
-            return nfl.import_schedules(candidate)
+            return schedules.import_schedules(candidate)
         except Exception as error:  # nfl_data_py raises bare Exception for unpublished seasons
             print(f"Schedule fetch failed for {candidate}: {error}")
     return pd.DataFrame()

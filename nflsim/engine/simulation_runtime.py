@@ -23,6 +23,7 @@ except Exception:
 from nflsim.engine.model_architecture import (
     DEFAULT_FLAT_ARCH,
     HierarchicalLatentGameModel,
+    MultitaskHead,
     arch_sidecar_path,
     build_network,
     infer_arch_from_state_dict,
@@ -32,6 +33,7 @@ from nflsim.engine.model_architecture import (
 from nflsim.engine.ngmm_model import NGMMModel
 from nflsim.engine.defaults import artifact_dir
 from nflsim.engine.game_effects import GameEffects
+from nflsim.engine import injected_inputs, rules
 from nflsim.features.goal_line import GOAL_CAPPED_MODELS, GOAL_LINE_COLUMNS, goal_line_inputs
 
 
@@ -270,7 +272,7 @@ class SimulationRuntime:
         "penalty_no_play", "penalty_on_play", "penalty_yards", "penalty_first_down",
     ]
     # Loaded when the bundle has them; older bundles fall back to the previous behavior.
-    optional_models = ["sack_yards", "punt_distance", "punt_return", "kickoff"]
+    optional_models = ["sack_yards", "punt_distance", "punt_return", "kickoff", "dropback", "throw", "run_location"]
     # Bound scaled inputs so a near-zero-variance training column (StandardScaler
     # scale_ ~1e-11) can't turn a tiny real-world deviation into a z-score in the
     # hundreds of millions and saturate/degenerate the network's output.
@@ -310,10 +312,51 @@ class SimulationRuntime:
         )
         self._sync_hierarchical_runtime_schema()
         self.game_effects = GameEffects.load(self.data_dir)
+        self.apply_temperatures()
         strength = getattr(self.game_effects, "strength", None)
         if strength:  # a fitted team term reads its ratings from the team rows even when no network uses them
             self.required_team_feature_columns = sorted(
                 set(self.required_team_feature_columns) | set(strength["offense"]) | set(strength["defense"]))
+
+    def class_labels(self, model: str) -> List[str]:
+        """A classification model's class names, from its sidecar (dims.class_labels)."""
+        cache = self.__dict__.setdefault("_class_labels", {})
+        if model not in cache:
+            path = Path(self.data_dir) / f"{model}_arch.json"
+            labels = json.loads(path.read_text()).get("dims", {}).get("class_labels") if path.exists() else None
+            if not labels:
+                raise ValueError(f"{model}: sidecar has no class labels")
+            cache[model] = list(labels)
+        return cache[model]
+
+    def injected_columns(self, model_key: str) -> List[str]:
+        """Columns this model expects that the runtime supplies by name (nflsim.engine.injected_inputs)."""
+        cache = self.__dict__.setdefault("_injected_columns", {})
+        if model_key not in cache:
+            processor = getattr(self, "processor", {}).get(model_key)
+            cache[model_key] = injected_inputs.injectable(
+                [str(column) for column in getattr(processor, "feature_names_in_", [])])
+        return cache[model_key]
+
+    def with_injected(self, model_key: str, row: "PlayRow") -> "PlayRow":
+        columns = self.injected_columns(model_key)
+        if not columns:
+            return row
+        values = injected_inputs.fill(columns, row, getattr(self, "play_state", None) or {})
+        return PlayRow({**row, **values}) if values else row
+
+    def apply_temperatures(self) -> None:
+        """Divide each network's logits by the temperature its game effects were fit with, by scaling its output
+        layer, so every forward path (one row, batched, sklearn or compiled inputs) gets the same logits."""
+        temperatures = getattr(self.game_effects, "temperatures", {}) if self.game_effects is not None else {}
+        for model, temperature in temperatures.items():
+            network = self.model_dict.get(model)
+            out = getattr(network, "out", None)
+            if not isinstance(out, nn.Linear):
+                raise ValueError(f"{model}: a temperature needs a network with an output layer")
+            with torch.no_grad():
+                out.weight.div_(temperature)
+                out.bias.div_(temperature)
 
     def _record_schema_issue(self, message: str) -> None:
         if message not in self.schema_issues:
@@ -647,7 +690,10 @@ class SimulationRuntime:
                         f"assuming {DEFAULT_FLAT_ARCH['activation']} activation"
                     )
                 network: nn.Module
-                if (sidecar or {}).get("kind") == "ngmm":
+                if (sidecar or {}).get("kind") == "multitask":
+                    # A head of a shared-trunk network (nflsim.models.multitask); its sidecar has the full shape.
+                    network = build_network("multitask", sidecar["dims"], sidecar.get("arch"))
+                elif (sidecar or {}).get("kind") == "ngmm":
                     dims = (sidecar or {}).get("dims", {})
                     network = build_network("ngmm", dims, (sidecar or {}).get("arch"))
                     prior_proc_path = self.data_dir / f"{model}_prior_preprocessor.pkl"
@@ -726,8 +772,9 @@ class SimulationRuntime:
                 processor = self.processor.get(model)
                 if processor is not None and hasattr(processor, "get_feature_names_out") and not isinstance(network, (HierarchicalLatentGameModel, NGMMModel)):
                     processor_width = int(len(processor.get_feature_names_out()))
-                    if processor_width != int(state_dict["fc1.weight"].shape[1]):
-                        message = f"{model}: preprocessor width {processor_width} != checkpoint width {int(state_dict['fc1.weight'].shape[1])}"
+                    checkpoint_width = int(getattr(network, "input_width", 0) or state_dict["fc1.weight"].shape[1])
+                    if processor_width != checkpoint_width:
+                        message = f"{model}: preprocessor width {processor_width} != checkpoint width {checkpoint_width}"
                         self._record_schema_issue(message)
                         if self.strict_schema:
                             raise ValueError(message)
@@ -743,6 +790,8 @@ class SimulationRuntime:
             expected_width = network.stage3_model.fc1.in_features
         elif isinstance(network, HierarchicalLatentGameModel):
             expected_width = network.fc1.in_features - network.latent_dim
+        elif isinstance(network, MultitaskHead):
+            expected_width = network.input_width
         else:
             expected_width = network.fc1.in_features if hasattr(network, "fc1") else network.fixed[0].in_features
         values = values.astype(np.float32)
@@ -836,7 +885,7 @@ class SimulationRuntime:
         latent_draw: Optional[np.ndarray] = None,
     ) -> torch.Tensor:
         if isinstance(play_frame, PlayRow):
-            play_frame = play_frame.frame()
+            play_frame = self.with_injected(model_key, play_frame).frame()
         self._validate_selector_required_columns(model_key, play_frame)
         # For cascade models, inject the residual_com feature before preprocessing
         model = self.model_dict[model_key]
@@ -1082,6 +1131,39 @@ def scoring_extras() -> Optional[Dict[str, Any]]:
     return _SCORING_EXTRAS[path]
 
 
+TIMEOUTS_ENV = "NFLSIM_TIMEOUTS"
+TIMEOUTS_DEFAULT = Path(__file__).resolve().parents[1] / "config" / "timeouts.json"
+_TIMEOUTS: Dict[str, Any] = {}
+
+
+def timeout_settings(bundle_needs_them: bool = False) -> Optional[Dict[str, Any]]:
+    """Timeouts and the two-minute warning: on when NFLSIM_TIMEOUTS names a settings JSON from
+    nflsim.sim.timeout_settings, or, with that unset, when the bundle's models take timeouts as inputs
+    (nflsim/config/timeouts.json then). NFLSIM_TIMEOUTS=off turns them off. The bundle's clock model must be
+    trained without timeout-stopped plays (fit_minimal --time-without-stoppages), or their stops would be
+    counted twice."""
+    import os
+
+    path = os.environ.get(TIMEOUTS_ENV) or (str(TIMEOUTS_DEFAULT) if bundle_needs_them else "")
+    if not path or path.lower() in {"off", "0", "none"}:
+        return None
+    if path not in _TIMEOUTS:
+        _TIMEOUTS[path] = json.loads(Path(path).read_text(encoding="utf-8"))
+    return _TIMEOUTS[path]
+
+
+def timeout_window(quarter: int, clock: float) -> str:
+    if quarter in (2, 4) and clock <= 120:
+        return "half_last2"
+    if quarter == 4 and clock <= 300:
+        return "q4_last5"
+    return "other"
+
+
+def margin_bucket(margin: float) -> str:
+    return "down9+" if margin <= -9 else "down1-8" if margin < 0 else "tied" if margin == 0 else "up1-8" if margin < 9 else "up9+"
+
+
 CLOCK_FIXES_ENV = "NFLSIM_CLOCK_FIXES"
 _CLOCK_FIXES: Dict[str, Any] = {}
 
@@ -1131,6 +1213,18 @@ def go_for_two_chance(extras: Dict[str, Any], margin: float, late: bool) -> floa
     return float(table.get(key, table["default"]))
 
 
+def onside_chance(extras: Dict[str, Any], kicker_margin: float, quarter: int, clock: float) -> float:
+    """How often the kicking team tries an onside kick, by its margin and the time left (settings from
+    nflsim.sim.scoring_extras_settings); 0 when the settings have no onside section."""
+    onside = extras.get("onside")
+    if not onside:
+        return 0.0
+    window = "last5" if quarter == 4 and clock <= 300 else "q4" if quarter == 4 else "other"
+    table = onside[window]
+    limit = int(extras["max_margin"])
+    return float(table.get(str(int(np.clip(round(kicker_margin), -limit, limit))), table["default"]))
+
+
 class Play:
     def __init__(self, down: int, distance: int, yardline: int, game: "Game"):
         self.down = down
@@ -1145,6 +1239,7 @@ class Play:
         self.punt = False
         self.game = game
         self.field_goal_attempt = False
+        self.field_goal_made = False
         self.type = "other"
 
     def simulate(self, offense: Team, defense: Team, is_pat: bool = False) -> None:
@@ -1196,7 +1291,12 @@ class Play:
         # special-teams decisions. This keeps core model behavior while preventing
         # unrealistic early-down punts/field goals and improving 4th-down realism.
         play_type = np.random.choice(["kick", "pass", "punt", "run"], p=play_selection[0, :])
-        if not is_pat:
+        if not is_pat and rules.model_play_calls():
+            # Experiment: the play model decides kicks and punts on every down; only impossible calls are redrawn.
+            if rules.impossible_play_call(play_type, self.down, self.yardline):
+                play_type = np.random.choice(
+                    list(rules.PLAY_TYPES), p=rules.without_play_type(play_selection[0, :], play_type))
+        elif not is_pat:
             if self.down < 4 and play_type in {"kick", "punt"}:
                 pass_prob = float(play_selection[0, 1])
                 run_prob = float(play_selection[0, 3])
@@ -1278,8 +1378,7 @@ class Play:
                 if good:
                     self.game.diagnostics["kick_attempts"]["fg_made"] += 1
                     offense.stats["kick_made"] += 1
-                    # The kick travels from 7 yards behind the line, and the posts are 10 yards past the goal line.
-                    distance = 117 - self.game.yardline
+                    distance = rules.field_goal_distance(self.game.yardline)
                     if distance <= 39:
                         offense.stats["fg 0-39"] += 1
                     elif distance <= 49:
@@ -1287,10 +1386,12 @@ class Play:
                     else:
                         offense.stats["fg 50-59"] += 1  # DraftKings pays 50+ yards the same, so this bucket includes 60+.
                     offense.score += 3
+                    self.field_goal_made = True
                     self.description = f"{offense.name} made the kick"
                 else:
                     self.description = f"{offense.name} missed the kick"
-                    self.yards_gained -= 8
+                    # Ends at the receiving team's start: the spot of the kick, or its 20.
+                    self.yards_gained = (100 - rules.missed_field_goal_start(self.yardline)) - self.yardline
                 self.field_goal_attempt = True
             return
 
@@ -1360,10 +1461,6 @@ class Play:
             for collist in runtime.column_dict["sack"]:
                 cols.extend(getattr(runtime, collist))
             sack = build_frame_from_values(sack_pred_columns, cols)
-            sack_prob = F.softmax(
-                runtime.forward_model_logits("sack", sack, base_row, latent_draw=_latent_for("sack")),
-                dim=1,
-            ).detach().numpy()[0][1]
 
             comp_columns = gc.copy()
             comp_columns.extend(dc)
@@ -1376,49 +1473,39 @@ class Play:
             for collist in runtime.column_dict["comp"]:
                 cols.extend(getattr(runtime, collist))
             comp = build_frame_from_values(comp_columns, cols)
-            #for col, val in comp.iloc[0].items():
-                #print(offense.name, col, val)
-            completion_prob = F.softmax(
-                runtime.forward_model_logits("comp", comp, base_row, latent_draw=_latent_for("comp")),
-                dim=1,
-            ).detach().numpy()[0][1]
-            interception_prob = F.softmax(
-                runtime.forward_model_logits("int", comp, base_row, latent_draw=_latent_for("int")),
-                dim=1,
-            ).detach().numpy()[0][1]
-            scramble_prob = 0.0
-            if "scramble" in runtime.model_dict:
-                scramble_prob = float(
-                    F.softmax(
-                        runtime.forward_model_logits("scramble", sack, base_row, latent_draw=_latent_for("scramble")),
-                        dim=1,
-                    ).detach().numpy()[0][1]
-                )
+            if "dropback" in runtime.model_dict and "throw" in runtime.model_dict:
+                # One dropback model (sack, scramble or throw) and one throw model (complete, incomplete or
+                # interception) in place of four separate yes/no models renormalized together.
+                dropback = self.dropback_outcomes(runtime, sack_pred_columns, comp_columns, base_row, _latent_for)
+                probs = np.array(dropback, dtype=float)
+            else:
+                sack_prob = F.softmax(
+                    runtime.forward_model_logits("sack", sack, base_row, latent_draw=_latent_for("sack")),
+                    dim=1,
+                ).detach().numpy()[0][1]
+                completion_prob = F.softmax(
+                    runtime.forward_model_logits("comp", comp, base_row, latent_draw=_latent_for("comp")),
+                    dim=1,
+                ).detach().numpy()[0][1]
+                interception_prob = F.softmax(
+                    runtime.forward_model_logits("int", comp, base_row, latent_draw=_latent_for("int")),
+                    dim=1,
+                ).detach().numpy()[0][1]
+                scramble_prob = 0.0
+                if "scramble" in runtime.model_dict:
+                    scramble_prob = float(
+                        F.softmax(
+                            runtime.forward_model_logits("scramble", sack, base_row, latent_draw=_latent_for("scramble")),
+                            dim=1,
+                        ).detach().numpy()[0][1]
+                    )
 
-            # Context-aware pass outcome rewrite: the model outputs are still primary, but we
-            # reweight classes to better match observed completion/rush/TD environment without
-            # post-hoc score calibration.
-#            comp_mult = 1.00
-##            sack_mult = 0.96
-##            int_mult = 0.95
-##            scramble_mult = 1.02
-##            if self.yardline >= 80:
-##                comp_mult += 0.03
-##                sack_mult *= 0.97
-##            if self.yardline >= 90:
-##                comp_mult += 0.03
-##                int_mult *= 0.95
-
-##            sack_prob = max(sack_prob * sack_mult, 0.0)
-##            completion_prob = max(completion_prob * comp_mult, 0.0)
-##            interception_prob = max(interception_prob * int_mult, 0.0)
-##            scramble_prob = max(scramble_prob * scramble_mult, 0.0)
-            if runtime.pass_outcomes_given_attempt:
-                throw_prob = max(1 - sack_prob - scramble_prob, 0)
-                completion_prob *= throw_prob
-                interception_prob *= throw_prob
-            incomplete_prob = max(1 - sack_prob - completion_prob - interception_prob - scramble_prob, 0)
-            probs = np.array([sack_prob, completion_prob, interception_prob, scramble_prob, incomplete_prob])
+                if runtime.pass_outcomes_given_attempt:
+                    throw_prob = max(1 - sack_prob - scramble_prob, 0)
+                    completion_prob *= throw_prob
+                    interception_prob *= throw_prob
+                incomplete_prob = max(1 - sack_prob - completion_prob - interception_prob - scramble_prob, 0)
+                probs = np.array([sack_prob, completion_prob, interception_prob, scramble_prob, incomplete_prob])
             probs = probs / probs.sum()
             outcome = np.random.choice([0, 1, 2, 3, 4], p=probs)
 
@@ -1492,19 +1579,21 @@ class Play:
                 defense.stats["interception"] += 1
                 self.game.diagnostics["yardage"]["air"]["plays"] += 1
                 self.game.diagnostics["yardage"]["air"]["yards"] += float(air_yards)
-                if air_yards + self.yardline >= 100:
-                    air_yards = 80 - (air_yards + self.yardline)
                 self.yards_gained = air_yards
                 self.turnover = True
                 qb.stats["interceptions"] += 1
                 qb.stats["air_yards"] += air_yards
                 self.description = f"{qb.name} threw an interception!"
                 self._apply_return_yards(gc, defense)
+                if air_yards + self.yardline >= 100 and not self.defensive_touchdown:
+                    # Picked off in the end zone: a touchback unless the return gets past the 20.
+                    start = rules.end_zone_turnover_start(100 - (self.yardline + self.yards_gained))
+                    self.yards_gained = (100 - start) - self.yardline
 
             elif outcome == 0:
                 self.type = "sack"
                 self.game.diagnostics["pass_outcomes"]["sack"] += 1
-                qb.stats["pass_attempts"] += 1
+                # NFL box scores (and nflverse player stats) don't count a sack as a pass attempt.
                 qb.stats["sacks"] += 1
                 defense.stats["sack"] += 1
                 if "sack_yards" in runtime.model_dict:
@@ -1609,6 +1698,17 @@ class Play:
                 cols.extend(getattr(runtime, resolved))
             rb.stats["rushing_attempts"] += 1
             rush = runtime.with_goal_line_inputs("rush", build_frame_from_values(rush_columns, cols), 100 - self.yardline)
+            if "run_location" in runtime.model_dict:
+                # Run-location stage: draw the lane, then rush yards read it (and that side's run ratings).
+                lane_columns = [column for group in runtime.column_dict["run_location"]
+                                for column in getattr(runtime, "rusher_columns" if group == "rusher_cols" else group)]
+                lane_logits = runtime.forward_model_logits("run_location", build_frame_from_values(rush_columns, lane_columns),
+                                                           base_row, latent_draw=_latent_for("run_location"))
+                lanes = runtime.class_labels("run_location")
+                lane = str(np.random.choice(lanes, p=F.softmax(lane_logits, dim=1).detach().numpy()[0]))
+                rush["run_lane"] = lane
+                self.game.diagnostics.setdefault("run_lanes", {}).setdefault(lane, 0)
+                self.game.diagnostics["run_lanes"][lane] += 1
             rush_prob = get_probs(
                 runtime.forward_model_logits("rush", rush, base_row, latent_draw=_latent_for("rush")).detach().numpy()
             )
@@ -1711,6 +1811,19 @@ class Play:
                 punter.stats["punt_yards"] += punt_yards
             self.description = f"{punter.name if punter else 'Punter'} punts for {self.yards_gained} yards"
 
+    @staticmethod
+    def dropback_outcomes(runtime, sack_values, comp_values, base_row, latent_for) -> List[float]:
+        """[sack, complete, interception, scramble, incomplete] from the dropback and throw models, which read the
+        sack and completion models' inputs."""
+        def probabilities(model, values):
+            columns = [column for group in runtime.column_dict[model] for column in getattr(runtime, group)]
+            frame = build_frame_from_values(values, columns)
+            logits = runtime.forward_model_logits(model, frame, base_row, latent_draw=latent_for(model))
+            return F.softmax(logits, dim=1).detach().numpy()[0]
+        sack, scramble, throw = probabilities("dropback", sack_values)
+        complete, incomplete, interception = probabilities("throw", comp_values)
+        return [sack, throw * complete, throw * interception, scramble, throw * incomplete]
+
     def _apply_return_yards(self, game_context: List[object], defense: Team) -> None:
         runtime = self.game.runtime
         cols: List[str] = []
@@ -1765,7 +1878,31 @@ class Game:
         self.kickoff_model = "kickoff" in runtime.model_dict
         self.split_punts = {"punt_distance", "punt_return"} <= set(runtime.model_dict)
         self.halftime_pending = False
-        self.opening_receiver: Optional[Team] = None
+        needs_timeouts = [model for model in runtime.model_dict
+                          if set(injected_inputs.TIMEOUT_COLUMNS) & set(runtime.injected_columns(model))]
+        timeouts = timeout_settings(bool(needs_timeouts))
+        self.timeout_rules = timeouts
+        self.timeouts_left: Optional[Dict[int, int]] = None
+        if timeouts is not None:
+            scope = getattr(runtime, "time_row_scope", None)
+            if scope is None and getattr(runtime, "data_dir", None) is not None:
+                arch = Path(runtime.data_dir) / "time_arch.json"
+                scope = json.loads(arch.read_text()).get("row_scope") if arch.exists() else None
+            if scope != "without_stoppages":
+                raise ValueError("NFLSIM_TIMEOUTS needs a clock model trained without timeout-stopped plays "
+                                 "(fit_minimal --time-without-stoppages)")
+            self.timeouts_left = {id(team1): int(timeouts["per_half"]), id(team2): int(timeouts["per_half"])}
+        if needs_timeouts and self.timeouts_left is None:
+            raise ValueError(f"{needs_timeouts} take timeouts remaining as inputs; turn on NFLSIM_TIMEOUTS")
+        needs_tables = [model for model in runtime.model_dict
+                        if any(column.startswith(injected_inputs.PREGAME_PREFIX) for column in runtime.injected_columns(model))]
+        if needs_tables and (getattr(runtime, "pregame", None) is None or getattr(runtime, "game_week", None) is None):
+            raise ValueError(f"{needs_tables} take pregame-table inputs; set NFLSIM_PREGAME_TABLES")
+        self.opening_receiver = None
+        self.drives: Dict[int, List[Dict[str, Any]]] = {}
+        self.current_drive: Optional[Dict[str, Any]] = None
+        # Points (touchdown plus try) each team scored on returns and defense, left out of DraftKings points allowed.
+        self.return_td_points: Dict[int, int] = {id(team1): 0, id(team2): 0}
         # Overtime (with clock fixes on, the default): who received first, whose possessions are over, and who has the ball.
         self.overtime_pending = False
         self.overtime_first: Optional[Team] = None
@@ -1876,11 +2013,11 @@ class Game:
         )
         rushing_attempts = float(sum(player.stats.get("rushing_attempts", 0) for player in all_players))
         pass_outcomes_total = float(sum(self.diagnostics["pass_outcomes"].values()))
-        # By design this is NOT expected to be 0: `pass_outcomes_total` counts every play the
-        # selector routed to "pass" (sack/complete/interception/scramble/incomplete), but real
-        # NFL stat convention excludes scrambles from `pass_attempts` (a scramble is a QB run,
-        # not a passing attempt). So pass_attempt_delta should equal -scramble_count once sacks
-        # are correctly counted (see qb.stats["pass_attempts"] += 1 in the sack branch above).
+        # By design this is NOT expected to be 0: `pass_outcomes_total` counts every dropback
+        # (sack/complete/interception/scramble/incomplete), while NFL box scores count neither
+        # scrambles (QB runs) nor sacks as pass attempts. So pass_attempt_delta should equal
+        # -(scramble_count + sack_count). Runs made before this change counted sacks as
+        # attempts, where it equals -scramble_count.
         pass_attempt_delta = float(pass_attempts - pass_outcomes_total)
         return {
             "play_call_pass": float(self.diagnostics["play_calls"]["pass"]),
@@ -1907,7 +2044,13 @@ class Game:
             "pat_made": float(self.diagnostics["kick_attempts"]["pat_made"]),
             **({"two_point_tries": float(self.diagnostics.get("two_point", {}).get("tries", 0)),
                 "two_point_made": float(self.diagnostics.get("two_point", {}).get("made", 0)),
+                "onside_tries": float(self.diagnostics.get("onside", {}).get("tries", 0)),
+                "onside_recovered": float(self.diagnostics.get("onside", {}).get("recovered", 0)),
                 "safeties": float(self.diagnostics.get("safeties", 0))} if scoring_extras() is not None else {}),
+            **({f"run_lane_{lane}": float(self.diagnostics.get("run_lanes", {}).get(lane, 0)) for lane in injected_inputs.RUN_LANES}
+               if "run_location" in self.runtime.model_dict else {}),
+            **({"timeouts": float(self.diagnostics.get("timeouts", 0)),
+                "two_minute_warnings": float(self.diagnostics.get("two_minute_warnings", 0))} if self.timeouts_left is not None else {}),
             **({"kneels": float(self.diagnostics.get("kneels", 0)),
                 "overtimes": float(self.diagnostics.get("overtimes", 0))} if clock_fixes() is not None else {}),
             "rush_plays": float(self.diagnostics["yardage"]["rush"]["plays"]),
@@ -1965,12 +2108,36 @@ class Game:
         max_to_goal = max(1.0, 100.0 - self.yardline)
         self.distance = float(np.clip(float(self.distance), 1.0, max_to_goal))
 
-    def switch_possession(self, yardline: int = 70) -> None:
+    def switch_possession(self, yardline: int = 70, how: str = "other") -> None:
         self.possession, self.defense = self.defense, self.possession
         self.yardline = 100 - yardline
         self.down = 1
         self.distance = 10
         self._normalize_down_distance()
+        self.start_drive(how)
+
+    def start_drive(self, how: str) -> None:
+        """The team with the ball starts a drive at the current yardline (``how``: kickoff, punt, turnover, downs,
+        missed_fg, free_kick, other); the previous drive ends with the points its offense scored."""
+        self.end_drive()
+        self.current_drive = {"team": self.possession, "how": how, "start": float(self.yardline),
+                              "score_before": self.possession.score, "red_zone": False}
+
+    def end_drive(self) -> None:
+        drive = getattr(self, "current_drive", None)
+        if drive is None:
+            return
+        team = drive.pop("team")
+        drive["points"] = team.score - drive.pop("score_before")
+        self.__dict__.setdefault("drives", {}).setdefault(id(team), []).append(drive)
+        self.current_drive = None
+
+    def drive_summary(self, team: Team) -> Dict[str, float]:
+        """One team's drives in this game: count, points scored on them, red-zone trips, mean start (own yardline)."""
+        drives = self.drives.get(id(team), [])
+        return {"drives": float(len(drives)), "drive_points": float(sum(drive["points"] for drive in drives)),
+                "red_zone_trips": float(sum(drive["red_zone"] for drive in drives)),
+                "drive_start_mean": float(np.mean([drive["start"] for drive in drives])) if drives else np.nan}
 
     def special_teams_values(self, kicking: Team, receiving: Team) -> Dict[str, float]:
         """kick_/ret_ special-teams features for a punt or kickoff (missing team columns are league average, 0)."""
@@ -1998,6 +2165,12 @@ class Game:
         """Kick off to the other team, which starts where the kickoff model puts it; a return TD scores 7 and it kicks back."""
         while True:
             receiving = self.team2 if kicking is self.team1 else self.team1
+            self.publish_play_state(receiving, kicking)
+            extras = scoring_extras()
+            chance = 0.0 if extras is None else onside_chance(extras, kicking.score - receiving.score, self.quarter, self.clock)
+            if chance > 0 and random.random() < chance:
+                self.onside_kick(kicking, receiving, extras["onside"])
+                return
             state = [kicking.score, 1, self.game_seconds(), receiving.score,
                      receiving.home, 35, 10, self.dome, receiving.score - kicking.score]
             start = self.sample_special_teams("kickoff", state, self.special_teams_values(kicking, receiving), receiving)
@@ -2005,8 +2178,9 @@ class Game:
             self.diagnostics["special_teams"]["kickoff_start_sum"] += min(start, 100.0)
             self.possession, self.defense = receiving, kicking
             if start >= 100:
-                receiving.score += 7
+                receiving.score += 6
                 receiving.stats["defensive_touchdown"] += 1
+                self.return_td_points[id(receiving)] += 6 + self.try_after_touchdown(receiving, kicking)
                 self.diagnostics["special_teams"]["kickoff_return_tds"] += 1
                 kicking = receiving
                 continue
@@ -2014,7 +2188,24 @@ class Game:
             self.down = 1
             self.distance = 10
             self._normalize_down_distance()
+            self.start_drive("kickoff")
             return
+
+    def onside_kick(self, kicking: Team, receiving: Team, settings: Dict[str, Any]) -> None:
+        """An onside kick: the kicking team keeps the ball near midfield if it recovers, else the receiving team
+        starts there."""
+        counts = self.diagnostics.setdefault("onside", {"tries": 0, "recovered": 0})
+        counts["tries"] += 1
+        if random.random() < float(settings["recovery"]):
+            counts["recovered"] += 1
+            self.possession, self.defense = kicking, receiving
+            self.yardline = float(settings["recovered_start"])
+        else:
+            self.possession, self.defense = receiving, kicking
+            self.yardline = float(settings["lost_start"])
+        self.down, self.distance = 1, 10
+        self._normalize_down_distance()
+        self.start_drive("onside")
 
     def _sample_post_score_switch_yardline(self) -> int:
         """Sample receiving field position after kickoff (expressed in the current
@@ -2077,6 +2268,60 @@ class Game:
         self.clock -= time_elapsed
         if self.clock <= 0:
             self.advance_quarter()
+        return time_elapsed
+
+    def publish_play_state(self, offense: Optional[Team] = None, defense: Optional[Team] = None) -> None:
+        """The situation before the next snap (or kick), for models trained with situation inputs
+        (nflsim.engine.injected_inputs): quarter, seconds left in the half, timeouts, second-half kickoff, and the
+        margin scaled by elapsed time. ``offense`` is the team with the ball (the receiving team on a kickoff)."""
+        runtime = getattr(self, "runtime", None)
+        if runtime is None:
+            return
+        offense = offense or self.possession
+        defense = defense or self.defense
+        quarter, clock = int(self.quarter), float(self.clock)
+        opening_receiver = getattr(self, "opening_receiver", None)
+        state = {
+            "qtr": quarter,
+            "half_seconds_remaining": clock + 900.0 if quarter in (1, 3) else clock,
+            "receive_2h_ko": float(quarter <= 2 and opening_receiver is not None and offense is not opening_receiver),
+            "diff_time_ratio": injected_inputs.diff_time_ratio(offense.score - defense.score, self.game_seconds()),
+            "_attributes": offense.attributes,
+        }
+        tables, week = getattr(runtime, "pregame", None), getattr(runtime, "game_week", None)
+        if tables is not None and week is not None:
+            from nflsim.features.pregame_tables import game_state_values
+            state.update(game_state_values(tables, week[0], week[1], offense.name, defense.name))
+        if getattr(self, "timeouts_left", None) is not None:
+            state["posteam_timeouts_remaining"] = self.timeouts_left[id(offense)]
+            state["defteam_timeouts_remaining"] = self.timeouts_left[id(defense)]
+        runtime.play_state = state
+
+    def stop_clock(self, play: "Play", quarter: int, clock_before: float) -> None:
+        """With NFLSIM_TIMEOUTS: the two-minute warning stops a clock that ran through 2:00, and after a play whose
+        clock keeps running the defense, or else the offense, may call a timeout, which leaves only the play's own
+        seconds off the clock."""
+        if getattr(self, "timeouts_left", None) is None or self.quarter != quarter:
+            return
+        settings = self.timeout_rules
+        if quarter in (2, 4) and clock_before > 120 > self.clock:
+            self.clock = 120
+            self.diagnostics["two_minute_warnings"] = self.diagnostics.get("two_minute_warnings", 0) + 1
+            return
+        if play.type not in {"complete_pass", "rush", "sack"} or play.touchdown or play.turnover:
+            return
+        window = timeout_window(quarter, self.clock)
+        margin = self.possession.score - self.defense.score
+        for team, side, own_margin in ((self.defense, "defense", -margin), (self.possession, "offense", margin)):
+            if self.timeouts_left[id(team)] <= 0:
+                continue
+            if random.random() < float(settings["policy"][f"{window}|{side}|{margin_bucket(own_margin)}"]):
+                self.timeouts_left[id(team)] -= 1
+                quantiles = settings["play_seconds"]
+                seconds = float(np.interp(random.random(), np.linspace(0, 1, len(quantiles)), quantiles))
+                self.clock = max(self.clock, clock_before - seconds)
+                self.diagnostics["timeouts"] = self.diagnostics.get("timeouts", 0) + 1
+                return
 
     def game_seconds(self) -> float:
         """Seconds left in the game as the play data records them: regulation counts down to 0, overtime from 600."""
@@ -2086,6 +2331,10 @@ class Game:
 
     def advance_quarter(self) -> None:
         self.quarter += 1
+        if getattr(self, "timeouts_left", None) is not None and self.quarter in (3, 5):
+            settings = self.timeout_rules
+            left = int(settings["per_half"] if self.quarter == 3 else settings["overtime"])
+            self.timeouts_left = {key: left for key in self.timeouts_left}
         if self.quarter == 3 and self.kickoff_model:
             self.halftime_pending = True
         fixes = clock_fixes()
@@ -2108,6 +2357,7 @@ class Game:
         else:
             self.possession, self.defense = receiving, kicking
             self.yardline, self.down, self.distance = 30, 1, 10
+            self.start_drive("kickoff")
         self.overtime_first = self.possession
         self.overtime_holder = self.possession
         self.overtime_done = []
@@ -2146,7 +2396,7 @@ class Game:
         self.diagnostics["yardage"]["time"]["seconds"] += seconds
         self.clock -= seconds
         if self.down >= 4:
-            self.switch_possession(self.yardline)
+            self.switch_possession(self.yardline, how="downs")
         else:
             self.down += 1
             self.distance -= yards
@@ -2286,6 +2536,9 @@ class Game:
                 fixes, self.quarter, self.clock, self.down, self.possession.score - self.defense.score, 100 - self.yardline)
             # Draw only when a kneel is possible, so the random stream (and a paired-seed run) matches the plain sim
             # until the first kneel situation.
+            if self.current_drive is not None and self.yardline >= 80:
+                self.current_drive["red_zone"] = True
+            self.publish_play_state()
             if chance > 0 and random.random() < chance:
                 self.kneel()
                 continue
@@ -2332,42 +2585,29 @@ class Game:
                 self.plays.append(play)
                 self.play_number += 1
                 self.tick_clock(play.type)
+                self.stop_clock(play, quarter, clock)
                 if live_pbp:
                     print(self._format_play_line(play, quarter, clock))
                 if play.field_goal_attempt:
-                    if play.yards_gained != 0:
-                        self.switch_possession(self.yardline + play.yards_gained)
+                    if not play.field_goal_made:
+                        self.switch_possession(self.yardline + play.yards_gained, how="missed_fg")
                         continue
                     if self.kickoff_model:
                         self.kickoff(self.possession)
                     else:
-                        self.switch_possession(70)
+                        self.switch_possession(70, how="kickoff")
                     continue
                 if play.touchdown:
-                    extras = scoring_extras()
-                    margin = self.possession.score - self.defense.score
-                    if extras is not None and random.random() < go_for_two_chance(extras, margin, self.quarter >= 4):
-                        passing = random.random() < extras["pass_share"]
-                        made = random.random() < extras["pass_success" if passing else "rush_success"]
-                        counts = self.diagnostics.setdefault("two_point", {"tries": 0, "made": 0})
-                        counts["tries"] += 1
-                        if made:
-                            counts["made"] += 1
-                            self.possession.score += 2
-                    else:
-                        pat = Play(0, 0, 0, game=self)
-                        pat.simulate(self.possession, self.defense, is_pat=True)
-                        self.plays.append(pat)
-                        self.play_number += 1
-                        if live_pbp:
-                            print(self._format_play_line(pat, self.quarter, self.clock))
+                    self.try_after_touchdown(self.possession, self.defense, live_pbp=live_pbp)
                     if self.kickoff_model:
                         self.kickoff(self.possession)
                     else:
-                        self.switch_possession(self._sample_post_score_switch_yardline())
+                        self.switch_possession(self._sample_post_score_switch_yardline(), how="kickoff")
                     break
                 if play.defensive_touchdown:
-                    self.defense.score += 7
+                    self.defense.score += 6
+                    points = 6 + self.try_after_touchdown(self.defense, self.possession, live_pbp=live_pbp)
+                    self.return_td_points[id(self.defense)] += points
                     if self.kickoff_model:
                         self.kickoff(self.defense)
                         continue
@@ -2375,6 +2615,7 @@ class Game:
                     self.yardline = 30
                     self.distance = 10
                     self._normalize_down_distance()
+                    self.start_drive("kickoff")
                     continue
 
                 net_yards = play.yards_gained
@@ -2408,7 +2649,7 @@ class Game:
                     # Safety: the defense scores two and gets a free kick; it starts at its own 40 or so.
                     self.defense.score += 2
                     self.diagnostics["safeties"] = self.diagnostics.get("safeties", 0) + 1
-                    self.switch_possession(100 - int(extras.get("safety_free_kick_start", 40)))
+                    self.switch_possession(100 - int(extras.get("safety_free_kick_start", 40)), how="free_kick")
                     continue
                 if net_yards >= self.distance or auto_first_down:
                     self.down = 1
@@ -2431,10 +2672,10 @@ class Game:
                         )
                     )
                 if play.punt or play.turnover:
-                    self.switch_possession(self.yardline)
+                    self.switch_possession(self.yardline, how="punt" if play.punt else "turnover")
                     continue
             else:
-                self.switch_possession(self.yardline)
+                self.switch_possession(self.yardline, how="downs")
             play_counter += 1
             if progress and play_counter % max(1, int(progress_interval)) == 0:
                 print(
@@ -2451,9 +2692,11 @@ class Game:
         progress_interval: int = 25,
     ) -> Dict[str, object]:
         self._resample_prior_embeddings()
+        self.opening_receiver = self.possession
         if self.kickoff_model:
-            self.opening_receiver = self.possession
             self.kickoff(self.defense)
+        else:
+            self.start_drive("kickoff")
         while (self.quarter <= 4 or self.overtime_pending or (self.quarter == 5 and self.overtime_first is not None)) \
                 and (self.clock > 0 or self.overtime_pending):
             if self.overtime_pending:
@@ -2466,17 +2709,41 @@ class Game:
                     f"[{summary_prefix}] progress: quarter {self.quarter}, clock {self.clock}, plays {self.play_number}",
                     flush=True,
                 )
+        self.end_drive()
         self.update_points_allowed()
         summary = self.build_game_summary()
         if print_summary:
             self.print_game_summary(summary, prefix=summary_prefix)
         return summary
 
+    def try_after_touchdown(self, scoring: Team, opponent: Team, live_pbp: bool = False) -> int:
+        """The try by the team that just scored a touchdown, offensive or not: a kicked PAT, or with
+        NFLSIM_SCORING_EXTRAS sometimes a two-point try. Returns the points it added."""
+        before = scoring.score
+        extras = scoring_extras()
+        margin = scoring.score - opponent.score
+        if extras is not None and random.random() < go_for_two_chance(extras, margin, self.quarter >= 4):
+            passing = random.random() < extras["pass_share"]
+            made = random.random() < extras["pass_success" if passing else "rush_success"]
+            counts = self.diagnostics.setdefault("two_point", {"tries": 0, "made": 0})
+            counts["tries"] += 1
+            if made:
+                counts["made"] += 1
+                scoring.score += 2
+        else:
+            pat = Play(0, 0, 0, game=self)
+            pat.simulate(scoring, opponent, is_pat=True)
+            self.plays.append(pat)
+            self.play_number += 1
+            if live_pbp:
+                print(self._format_play_line(pat, self.quarter, self.clock))
+        return scoring.score - before
+
     def update_points_allowed(self) -> None:
-        """Each defense's points allowed for DraftKings: the opponent's score less the touchdowns the opponent's own
-        defense and return teams scored (counted with the extra point), since those came off this team's offense."""
+        """Each defense's points allowed for DraftKings: the opponent's score less the points (touchdown and try) the
+        opponent's own defense and return teams scored, since those came off this team's offense."""
         for team, opponent in ((self.team1, self.team2), (self.team2, self.team1)):
-            team.stats["pa"] = opponent.score - 7 * opponent.stats.get("defensive_touchdown", 0)
+            team.stats["pa"] = opponent.score - self.return_td_points.get(id(opponent), 0)
 
     @staticmethod
     def _starting_qb(team: Team) -> Optional[Player]:

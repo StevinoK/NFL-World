@@ -398,6 +398,65 @@ in a `player_stats_wide.csv`. Skill slots for training, backtests and the dashbo
 `nflsim.features.slots.rank_slots`; empty slots get zero usage shares.
 Home/rest coefficients and optional teammate effects are not added as new inputs
 in this initial version. Existing home/rest variables remain in the model inputs.
+## Experiment switches
+
+Simulator experiments are off unless an environment variable turns them on in the process that runs the
+simulations (a Modal worker needs it set in its own environment):
+
+| Variable | Effect |
+| --- | --- |
+| `NFLSIM_SCORING_EXTRAS=<settings.json>` | Two-point tries (by margin and quarter), safeties and, when the settings have an `onside` section, onside kicks. `config/scoring_extras.json` is built from 2021-25 play-by-play by `python -m nflsim.sim.scoring_extras_settings` (0.49 two-point tries, 0.19 onside kicks with 8.6% recovered, 0.05 safeties per game) |
+| `NFLSIM_CLOCK_FIXES=<settings.json>` or `off` | Overtime and kneel-downs; on by default from `config/clock_fixes.json` |
+| `NFLSIM_PAIRED_SEEDS=1` | Seeds that leave out the bundle and run, so two builds play each simulation from the same draws |
+| `NFLSIM_STRENGTH_DRAWS=<settings.json>` | Draws each ridge rating once per simulated game from its posterior: `{"sd_table": "<csv>", "scale": 1.0}`, table from `python -m nflsim.ridge.uncertainty` (below) |
+| `NFLSIM_TIMEOUTS=<settings.json>` | Three timeouts per team per half (two in overtime), called after clock-running plays by a policy from play-by-play, and the two-minute warning. `config/timeouts.json` comes from `python -m nflsim.sim.timeout_settings` (2021-25). Needs a clock model trained with `fit_minimal --time-without-stoppages`; the simulator refuses others, whose runoff already includes timeouts |
+| `NFLSIM_PREGAME_TABLES=<csv>` | The pregame tables (`python -m nflsim.features.pregame_tables`) for bundles whose models take `pg_*` inputs; such bundles refuse to run without it |
+| `NFLSIM_MODEL_PLAY_CALLS=1` | The play model's kick and punt calls stand on every down (end-of-half field goals, going for it on 4th down); only field goals beyond 70 yards are redrawn. Off: the older overrides force a field goal on 4th-and-2+ within 54 yards and turn early-down kicks and punts into passes and runs |
+
+Rules in `nflsim/engine/rules.py` apply to every bundle: a sack is not a pass attempt (as in NFL box scores),
+an interception in the end zone is a touchback unless returned past the 20, a missed field goal goes over at the
+spot of the kick or the 20, and return and defensive touchdowns kick a try instead of counting 7.
+`joint_outcomes` subtracts sacks from QB attempts for runs simulated before that change (it reads their attempt
+diagnostics), so old baselines stay comparable.
+
+**Rating uncertainty.** Every simulated game uses the bundle's ratings as if they were exact, so scores spread
+less than the forecast errors. `python -m nflsim.ridge.uncertainty` refits the ridge for the weeks you will simulate,
+with the bundle's inputs and semantics, and writes each published rating's posterior SD and the coefficient it
+reads (bundles are unchanged):
+
+```powershell
+& $py -m nflsim.ridge.uncertainty --pbp <inputs>/pbp.parquet --schedule <inputs>/schedule.parquet `
+  --roster <inputs>/roster.parquet --player-value <bundle>/player_value.csv --feature-semantics <bundle semantics> `
+  --season 2026 --weeks 1-7 --output nflsim/outputs/strength_sd/2026_w1-7.csv
+```
+
+On 2023-25 team pass/rush EPA (`docs/analysis/2026-11-accuracy/exp_strength_uncertainty.py`), the ridge's
+predictive variance is about right (var z 0.93 / 0.92); for pass EPA the rating part is a little large (variance
+scale 0.71), so start with `"scale": 0.85`. Draws are independent across fits, so ratings that err together
+(a team's EPA and CPOE) are drawn apart; read the score SD and mean squared z from `forecast_scores` before raising
+the scale.
+
+Training options in `fit_minimal`: `--forward-validation` stops each network early on the latest training season
+(where rule and play-calling drift shows) instead of a random fifth of games, then retrains on every training
+season for the chosen number of epochs; `--recency-decay <factor>` weights training plays down by that factor per
+season before the latest. The shared crc32 holdout for the game effects is unchanged either way.
+Restructures (`docs/2026-11-local-run-restructures.md` has the test plan):
+
+- `--cross-fit` trains each network once per held-out fifth plus once on every game; `game_effects rows --cross-fit`
+  fits the effects on every game's out-of-fold logits.
+- `game_effects cv/final --temperature` fits one temperature per network with the effects; the runtime applies it.
+- `--added-inputs <json>` adds situation (`qtr`, `half_seconds_remaining`, timeouts, `receive_2h_ko`,
+  `diff_time_ratio`), derived (`distance_to_sticks`, `air_is_zero`), weather and `pg_*` pregame-table inputs
+  (`--pregame-tables <csv>`); the simulator fills them by name (`nflsim/engine/injected_inputs.py`).
+- `--dropback-models` adds dropback (sack/scramble/throw) and throw (complete/incomplete/interception) models, used
+  in place of sack, scramble, comp and int when a bundle has both.
+- `--run-location-model` adds run_location (seven lanes); give rush `run_lane` and `pg_run_lane_off/def_ypc`.
+- `python -m nflsim.models.multitask --base-dir <refit>` retrains a refit's flat and CORN networks as heads of one
+  shared trunk.
+
+`--time-without-stoppages` trains the clock model on plays not followed by a timeout or the two-minute warning
+(recorded as the sidecar's `row_scope`, which the game-effects refit follows), for use with `NFLSIM_TIMEOUTS`.
+
 ## Seed-averaged models
 
 A network's team-level predictions move with its random seed about as much as with a real model change.

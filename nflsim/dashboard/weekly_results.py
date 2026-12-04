@@ -7,6 +7,7 @@ histograms and binned heatmaps with explicit player+stat+range filters (no graph
 
 from __future__ import annotations
 
+from nflsim import schedules
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -90,7 +91,7 @@ def load_week_results(folder: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
 
 @st.cache_data(show_spinner=False)
 def load_market_lines(seasons: Tuple[int, ...]) -> pd.DataFrame:
-    schedule = nfl.import_schedules(list(seasons))
+    schedule = schedules.import_schedules(list(seasons))
     columns = ["game_id", "spread_line", "total_line", "gameday", "gametime"]
     return schedule[[column for column in columns if column in schedule.columns]].drop_duplicates("game_id")
 

@@ -293,3 +293,78 @@ def test_only_recent_four_seasons_of_ftn_are_eligible_after_first_observation():
     selected, _ = model_frame("int", plays, pd.DataFrame(), pd.DataFrame())
     assert set(selected.game_id.str[:4]) == {"2022", "2023", "2024"}
     assert plays.loc[plays.game_id.str[:4].le("2021"), "ridge_interception_worthy_venue_effect"].isna().all()
+
+@pytest.mark.parametrize("semantics", ["isolated_mu_v1", "isolated_mu_context_v2"])
+def test_coefficient_sds_follow_the_published_ratings(semantics):
+    pbp, games, roster = fixture()
+    params = {"yac_bayes": {}, "yac_oe_allowed": {}}
+    plain = build_estimates(pbp, games, roster, params, [TARGETS[0]], feature_semantics=semantics)
+    sds = []
+    posterior = build_estimates(pbp, games, roster, params, [TARGETS[0]], feature_semantics=semantics, coefficient_sds=sds)
+    # Same ratings either way (one solve is sparse LU, the other Cholesky).
+    merged = plain[0].merge(posterior[0], on=["player_id", "game_id", "source"])
+    assert np.allclose(merged.average_x, merged.average_y, atol=1e-8)
+    sds = pd.DataFrame(sds)
+    assert (sds.sd > 0).all() and set(sds.kind) <= {"player", "team"}
+    published = sds[sds.kind.eq("player")].merge(plain[0], left_on=["game_id", "entity", "column"],
+                                                  right_on=["game_id", "player_id", "source"])
+    assert len(published) == len(sds[sds.kind.eq("player")]) and published.block.eq("subject").all()
+    if semantics == "isolated_mu_context_v2":
+        # The defense output, the team's own defense mu and the opponent's context read the same coefficient.
+        defense = sds[sds.block.eq("defense")]
+        assert {"yac_oe_allowed", "ridge_yac_oe_defense_mu"} <= set(defense.column)
+        for _, rows in defense.groupby(["game_id", "label"]):
+            assert rows.sd.nunique() == 1
+    limited = []
+    only = build_estimates(pbp, games, roster, params, [TARGETS[0]], feature_semantics=semantics,
+                           predict_weeks={(2024, 4)}, coefficient_sds=limited)
+    assert set(only[0].game_id) == {"2024_04_B_A"} and set(pd.DataFrame(limited).game_id) == {"2024_04_B_A"}
+
+
+def test_clock_rows_can_leave_out_plays_stopped_by_a_timeout_or_the_warning():
+    from nflsim.features.training_data import followed_by_stoppage, model_frame
+    plays = pd.DataFrame({
+        "game_id": ["g"] * 5, "play_id": [1, 2, 3, 4, 5],
+        "desc": ["run", "Timeout #1 by A", "pass", "Two-Minute Warning", "run"], "timeout": [0, 1, 0, 0, 0]})
+    assert followed_by_stoppage(plays).tolist() == [True, False, True, False, False]
+    frame = pd.DataFrame({"game_id": "g", "posteam": "A", "defteam": "B", "penalty": 0, "play_type": "run",
+                          "incomplete_pass": 0, "complete_pass": 0, "rush_attempt": 1, "sack": 0, "punt_attempt": 0,
+                          "interception": 0, "field_goal_attempt": 0, "elapsed_time": [30.0, 6.0, 35.0],
+                          "followed_by_stoppage": [False, True, False]})
+    assert len(model_frame("time", frame, pd.DataFrame(), pd.DataFrame())[0]) == 3
+    kept, target = model_frame("time", frame, pd.DataFrame(), pd.DataFrame(), time_without_stoppages=True)
+    assert target.tolist() == [30.0, 35.0]
+
+
+def test_dropback_and_throw_rows_and_labels():
+    from nflsim.features.training_data import model_frame
+    plays = pd.DataFrame({"game_id": "g", "posteam": "A", "defteam": "B", "penalty": 0, "qb_dropback": 1,
+                          "sack": [1, 0, 0, 0, 0], "qb_scramble": [0, 1, 0, 0, 0], "complete_pass": [0, 0, 1, 0, 0],
+                          "interception": [0, 0, 0, 1, 0], "air_yards": [np.nan, np.nan, 8.0, 20.0, 5.0]})
+    _, dropback = model_frame("dropback", plays, pd.DataFrame(), pd.DataFrame())
+    assert dropback.tolist() == ["sack", "scramble", "throw", "throw", "throw"]
+    _, throw = model_frame("throw", plays, pd.DataFrame(), pd.DataFrame())
+    assert throw.tolist() == ["complete", "interception", "incomplete"]
+
+
+def test_dropback_specs_copy_the_sack_and_completion_inputs():
+    from nflsim.models.fit_minimal import dropback_specs
+    specs = {"sack": {"prefix": "sack", "columns": ["down"], "groups": ["game_state_cols"], "context_columns": [],
+                      "sidecar": {"kind": "flat"}},
+             "comp": {"prefix": "comp", "columns": ["air_yards"], "groups": ["pass_columns"], "context_columns": [],
+                      "sidecar": {"kind": "flat", "row_scope": "attempts"}}}
+    result = dropback_specs(specs)
+    assert result["dropback"]["columns"] == ["down"] and result["throw"]["groups"] == ["pass_columns"]
+    assert result["throw"]["sidecar"]["dims"]["class_labels"] == ["complete", "incomplete", "interception"]
+    assert "row_scope" not in result["throw"]["sidecar"] and result["dropback"]["prefix"] == "dropback"
+
+
+def test_run_location_spec_copies_rush_without_goal_line_inputs():
+    from nflsim.engine.injected_inputs import RUN_LANES
+    from nflsim.features.goal_line import GOAL_LINE_COLUMNS
+    from nflsim.models.fit_minimal import run_location_specs
+    rush = {"prefix": "rush", "columns": ["down", *GOAL_LINE_COLUMNS], "groups": ["game_state_cols", "rusher_cols"],
+            "context_columns": [], "sidecar": {"kind": "corn", "goal_capped": True}}
+    spec = run_location_specs({"rush": rush})["run_location"]
+    assert spec["columns"] == ["down"] and spec["groups"] == rush["groups"] and "goal_capped" not in spec["sidecar"]
+    assert spec["sidecar"]["kind"] == "flat" and spec["sidecar"]["dims"]["class_labels"] == list(RUN_LANES)

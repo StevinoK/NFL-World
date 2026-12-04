@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from nflsim import schedules
 import argparse
 from datetime import datetime
 from pathlib import Path
@@ -22,14 +23,14 @@ def main():
         import nfl_data_py as nfl
         from nflsim.features.bayesian_history import load_pbp_data
         pbp = load_pbp_data(args.years, cache_path=output_dir(ROOT / "artifacts/cache/pbp"))
-        schedule = nfl.import_schedules(args.years)
+        schedule = schedules.import_schedules(args.years)
         schedule = schedule[schedule.game_type.eq("REG")].copy()
         schedule["game_date"] = schedule.gameday
         schedule["location"] = schedule.get("location", pd.Series("Home", index=schedule.index))
         venue = next((column for column in ("stadium_id", "game_stadium", "stadium") if column in schedule), None)
         if venue is None:
             raise ValueError("Schedule lacks actual stadium identities; supply enriched schedule CSV explicitly")
-        roster = nfl.import_weekly_rosters(args.years)
+        roster = schedules.import_weekly_rosters(args.years)
         team_games = pd.concat([schedule[["game_id", "season", "week", "home_team"]].rename(columns={"home_team": "team"}), schedule[["game_id", "season", "week", "away_team"]].rename(columns={"away_team": "team"})])
         roster = roster.merge(team_games, on=["season", "week", "team"], how="inner", validate="many_to_one")
         injuries = nfl.import_injuries(args.years)

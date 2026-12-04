@@ -1,3 +1,4 @@
+from nflsim import schedules
 import numpy as np
 import pandas as pd
 
@@ -215,11 +216,11 @@ def test_load_inputs_uses_live_current_season_when_snapshot_is_stale(tmp_path, m
                    "game_type": "REG", "stadium_id": "OLD"}]).to_parquet(snapshot / "schedule.parquet")
     pd.DataFrame([{"game_id": "2025_01_A_B", "season": 2025, "week": 1,
                    "team": "A", "player_id": "OLD", "position": "QB", "status": "ACT"}]).to_parquet(snapshot / "roster.parquet")
-    monkeypatch.setattr(nfl, "import_schedules", lambda years: pd.DataFrame([{
+    monkeypatch.setattr(schedules, "import_schedules", lambda years: pd.DataFrame([{
         "game_id": "2026_06_PHI_DAL", "season": 2026, "week": 6, "gameday": "2026-10-18",
         "home_team": "DAL", "away_team": "PHI", "game_type": "REG", "stadium_id": "DAL-STADIUM",
     }]))
-    monkeypatch.setattr(nfl, "import_weekly_rosters", lambda years: pd.DataFrame([{
+    monkeypatch.setattr(schedules, "import_weekly_rosters", lambda years: pd.DataFrame([{
         "season": 2026, "week": 6, "team": "DAL", "player_id": "QB1", "position": "QB",
         "status": "ACT", "full_name": "Quarterback One",
     }]))

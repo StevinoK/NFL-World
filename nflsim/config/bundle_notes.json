@@ -19,6 +19,10 @@
     "detail": "Very noisy QB inputs dropped from the models, refreshed for 2026.",
     "name": "Noisy inputs dropped"
   },
+  "91d96dbff35b1b0b9dd92cfd01458c960f817cd5bd94b64257c1b2c627231fb0": {
+    "detail": "Situation and timeout inputs, cross-fit networks with seed-averaged play/target/rusher/time models, clock model trained without timeout stops; QB-aware passing inputs from the 11-17 package. Timeouts turn on automatically for this bundle.",
+    "name": "Combined restructure refit"
+  },
   "92c0f64988d2865401d6585e7ebbcc41eca86306b9c38f5f9a33dbe272386ba1": {
     "detail": "Yardage models treat plays stopped by the goal line as 'at least this far'. One training seed. Refreshed for 2026.",
     "name": "Goal-line models"
@@ -50,6 +54,10 @@
   "pv-attempts-20261105": {
     "detail": "Packaged before the weekly refresh, so it cannot simulate upcoming games.",
     "name": "Throws-only models (not refreshed)"
+  },
+  "pv-combined-20261127": {
+    "detail": "Situation and timeout inputs, cross-fit networks with seed-averaged play/target/rusher/time models, clock model trained without timeout stops; QB-aware passing inputs from the 11-17 package. Timeouts turn on automatically for this bundle.",
+    "name": "Combined restructure refit"
   },
   "pv-forecast-rain-20261106": {
     "detail": "Trained on archived forecasts. One rain strength per play model; the networks predict a dry game.",

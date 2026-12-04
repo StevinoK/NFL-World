@@ -36,8 +36,8 @@ from nflsim.engine.game_effects import FILE_NAME, head_width
 from nflsim.engine.model_architecture import build_network
 from nflsim.engine.simulation_runtime import SKILL_SLOT_ORDER
 from nflsim.features.goal_line import yards_available
-from nflsim.features.training_data import prepare_frame
-from nflsim.models.train import holdout_games
+from nflsim.features.training_data import DROPBACK_MODELS, prepare_frame
+from nflsim.models.train import HOLDOUT_FOLDS, game_folds, holdout_games
 from nflsim.paths import ROOT, write_json
 from nflsim.semantics import ISOLATED_MU_CONTEXT_V2
 
@@ -71,20 +71,40 @@ def load_rows(path: Path):
     return {model: ModelRows(**item) for model, item in stored["rows"].items()}, stored["extra"]
 
 
-def load_network(directory: Path, model: str, prefix: str):
+def load_network(directory: Path, model: str, prefix: str, fold: int | None = None):
+    """A refit's network; ``fold`` loads the cross-fit network that held that fold out."""
+    stem = prefix if fold is None else f"{prefix}_fold{fold}"
     sidecar = json.loads((directory / f"{prefix}_arch.json").read_text())
-    state = torch.load(directory / f"{prefix}_model.pt", map_location="cpu", weights_only=True)
+    state = torch.load(directory / f"{stem}_model.pt", map_location="cpu", weights_only=True)
     # Widths from the checkpoint (older sidecars count CORN outputs differently); CORN heads emit K-1 logits.
     width = int(state["out.weight"].shape[0])
-    dims = {"input_dim": int(state["fc1.weight"].shape[1]), "output_dim": width + (1 if sidecar["kind"] == "corn" else 0)}
-    network = build_network(sidecar["kind"], dims, sidecar.get("arch"))
+    if sidecar["kind"] == "multitask":  # a shared-trunk head; its sidecar has the full shape
+        network = build_network("multitask", sidecar["dims"], sidecar.get("arch"))
+    else:
+        dims = {"input_dim": int(state["fc1.weight"].shape[1]), "output_dim": width + (1 if sidecar["kind"] == "corn" else 0)}
+        network = build_network(sidecar["kind"], dims, sidecar.get("arch"))
     network.load_state_dict(state)
     network.eval().float()
-    processor = joblib.load(directory / f"{prefix}_preprocessor.pkl")
+    processor = joblib.load(directory / f"{stem}_preprocessor.pkl")
     bins = None
     if (directory / f"{prefix}_bins.csv").is_file():
         bins = pd.read_csv(directory / f"{prefix}_bins.csv")["0"].to_numpy(dtype=float)
     return sidecar, network, processor, bins
+
+
+def out_of_fold_logits(directory: Path, model: str, prefix: str, sidecar: dict, frame: pd.DataFrame) -> np.ndarray:
+    """Each row's logits from the cross-fit network that held its game's fold out."""
+    if int(sidecar.get("cross_fit_folds", 0)) != HOLDOUT_FOLDS:
+        raise ValueError(f"{model}: the refit has no cross-fit networks (fit_minimal --cross-fit)")
+    folds = game_folds(frame.game_id.to_numpy())
+    logits = None
+    for fold in range(HOLDOUT_FOLDS):
+        rows = np.flatnonzero(folds == fold)
+        _, network, processor, _ = load_network(directory, model, prefix, fold)
+        fold_logits = forward(network, transform(processor, frame.iloc[rows]))
+        logits = np.zeros((len(frame), fold_logits.shape[1])) if logits is None else logits
+        logits[rows] = fold_logits
+    return logits
 
 
 def transform(processor, frame: pd.DataFrame) -> torch.Tensor:
@@ -108,8 +128,10 @@ def encode_labels(model: str, sidecar: dict, target: pd.Series, bins: np.ndarray
     return pd.to_numeric(target).to_numpy(dtype=np.int64)
 
 
-def model_rows(directory: Path, specs: dict, prepared: pd.DataFrame, players, roster, keep=None) -> dict[str, ModelRows]:
-    """Base logits from the trained flat/CORN networks for every model's rows (optionally filtered by game)."""
+def model_rows(directory: Path, specs: dict, prepared: pd.DataFrame, players, roster, keep=None,
+               cross_fit: bool = False) -> dict[str, ModelRows]:
+    """Base logits from the trained flat/CORN networks for every model's rows (optionally filtered by game).
+    With ``cross_fit``, each row's logits come from the fold network that never saw its game."""
     from nflsim.models.fit_minimal import model_rows as build_rows
     result = {}
     for model, spec in specs.items():
@@ -118,8 +140,11 @@ def model_rows(directory: Path, specs: dict, prepared: pd.DataFrame, players, ro
             mask = keep(frame.game_id.to_numpy())
             frame, target = frame.loc[mask].reset_index(drop=True), target.loc[mask].reset_index(drop=True)
         sidecar, network, processor, bins = load_network(directory, model, spec["prefix"])
-        logits = forward(network, transform(processor, frame))
-        if sidecar["kind"] == "corn":
+        if cross_fit:
+            logits = out_of_fold_logits(directory, model, spec["prefix"], sidecar, frame)
+        else:
+            logits = forward(network, transform(processor, frame))
+        if sidecar["kind"] == "corn" or sidecar.get("head") == "corn":
             head, base = "corn", logits
         elif logits.shape[1] == 2:
             head, base = "binary", logits[:, 1:] - logits[:, :1]
@@ -170,8 +195,12 @@ def local_terms(head: str, base: torch.Tensor, label: torch.Tensor, delta: torch
 
 
 class GameEffectModel(torch.nn.Module):
-    def __init__(self, heads: dict[str, tuple[str, int]], game_dims: int, team_dims: int, private: bool, seed: int = 0):
+    def __init__(self, heads: dict[str, tuple[str, int]], game_dims: int, team_dims: int, private: bool, seed: int = 0,
+                 temperature: bool = False):
         super().__init__()
+        # Optional temperature per network, fit with the effects integrated out: the base logits are divided by it.
+        self.log_temperature = torch.nn.ParameterDict(
+            {model: torch.nn.Parameter(torch.zeros(1, dtype=DTYPE)) for model in heads} if temperature else {})
         generator = torch.Generator().manual_seed(seed)
         self.models = list(heads)
         self.heads = heads
@@ -193,6 +222,12 @@ class GameEffectModel(torch.nn.Module):
         self.private_dims = offset
         self.side_dims = self.team_dims + self.private_dims
         self.latent_dims = self.game_dims + 2 * self.side_dims
+
+    def scaled(self, model: str, base: torch.Tensor) -> torch.Tensor:
+        """A network's base logits under its fitted temperature (unchanged without one)."""
+        if model in self.log_temperature:
+            return base / self.log_temperature[model].exp()
+        return base
 
     def columns(self, model: str) -> torch.Tensor:
         """Latent indices each side's rows of a model load on: game block, that side's team block, its private block."""
@@ -225,6 +260,8 @@ class GameEffectModel(torch.nn.Module):
                 "team_loadings": self.team[model].detach().tolist(),
                 "private_scale": (self.log_scale[model].exp().detach() if self.private else torch.zeros(size, dtype=DTYPE)).tolist(),
             }
+            if model in self.log_temperature:
+                models[model]["temperature"] = float(self.log_temperature[model].exp().detach())
         return {"version": 1, "game_dims": self.game_dims, "team_dims": self.team_dims, "models": models}
 
 
@@ -281,7 +318,7 @@ def laplace_terms(effects: GameEffectModel, data: Data, z: torch.Tensor, curvatu
     gradient = -z.clone()
     precision = torch.eye(effects.latent_dims, dtype=DTYPE).repeat(games, 1, 1)
     for model, item in data.items.items():
-        ll, local_gradient, weight = local_terms(item["head"], item["base"], item["label"], shifts(effects, item, model, z), curvature, item.get("capped"))
+        ll, local_gradient, weight = local_terms(item["head"], effects.scaled(model, item["base"]), item["label"], shifts(effects, item, model, z), curvature, item.get("capped"))
         loglik = loglik.index_add(0, item["game"], ll)
         if not curvature or effects.latent_dims == 0:
             continue
@@ -334,9 +371,9 @@ def laplace_marginal(effects: GameEffectModel, data: Data, z: torch.Tensor) -> t
 
 
 def fit(data: Data, game_dims: int, team_dims: int, private: bool, iterations: int = 250, seed: int = 0,
-        learning_rate: float = 0.03, penalty: float = 1e-3, log_every: int = 25) -> GameEffectModel:
+        learning_rate: float = 0.03, penalty: float = 1e-3, log_every: int = 25, temperature: bool = False) -> GameEffectModel:
     heads = {model: (item["head"], item["width"]) for model, item in data.items.items()}
-    effects = GameEffectModel(heads, game_dims, team_dims, private, seed)
+    effects = GameEffectModel(heads, game_dims, team_dims, private, seed, temperature)
     optimizer = torch.optim.Adam(effects.parameters(), lr=learning_rate)
     z = None
     for iteration in range(iterations):
@@ -461,7 +498,7 @@ def effect_logits(effects: GameEffectModel | None, draws: int, games: int, seed:
         if effects is None:
             return item["base"]
         with torch.no_grad():
-            return item["base"] + shifts(effects, item, model, latent[draw])
+            return effects.scaled(model, item["base"]) + shifts(effects, item, model, latent[draw])
     return logits
 
 
@@ -552,7 +589,8 @@ def play_log_loss(data: Data, effects: GameEffectModel | None = None) -> pd.Seri
     result = {}
     for model, item in data.items.items():
         delta = effects.bias[model].detach()[None, :] if effects is not None else torch.zeros(1, item["base"].shape[1] if item["head"] == "multiclass" else 1, dtype=DTYPE)
-        ll = local_terms(item["head"], item["base"], item["label"], delta.expand(len(item["label"]), -1), False, item.get("capped"))[0]
+        base = effects.scaled(model, item["base"]).detach() if effects is not None else item["base"]
+        ll = local_terms(item["head"], base, item["label"], delta.expand(len(item["label"]), -1), False, item.get("capped"))[0]
         result[model] = float(-ll.mean())
     return pd.Series(result)
 
@@ -587,23 +625,42 @@ def load_inputs(tables: Path, seasons, player_table: Path | None = None, team_ta
 
 
 def refit_specs(model_dir: Path) -> dict:
-    from nflsim.models.fit_minimal import REFERENCE, apply_dropped_inputs, game_effects_specs, load_dropped_inputs, reduced_spec
+    from nflsim.models.fit_minimal import (REFERENCE, apply_added_inputs, apply_dropped_inputs, game_effects_specs,
+                                           load_added_inputs, load_dropped_inputs, reduced_spec)
     reference = json.loads((REFERENCE / "model_manifest.json").read_text())
     specs = game_effects_specs({model: reduced_spec(model, spec) for model, spec in reference["models"].items()}, reference)
-    specs = apply_dropped_inputs(specs, load_dropped_inputs(model_dir))
     trained = json.loads((model_dir / "reduced_model_manifest.json").read_text())["models"]
-    return {model: spec for model, spec in specs.items() if model in trained}
+    if set(DROPBACK_MODELS) & set(trained):  # in fit_minimal's order: before dropped and added inputs
+        from nflsim.models.fit_minimal import dropback_specs
+        specs = dropback_specs(specs)
+    if "run_location" in trained:
+        from nflsim.models.fit_minimal import run_location_specs
+        specs = run_location_specs(specs)
+    specs = apply_dropped_inputs(specs, load_dropped_inputs(model_dir))
+    specs = apply_added_inputs(specs, load_added_inputs(model_dir))
+    specs = {model: spec for model, spec in specs.items() if model in trained}
+    for spec in specs.values():
+        # Rows follow the refit's own choice (e.g. a clock model trained without timeout-stopped plays).
+        saved = model_dir / f"{spec['prefix']}_arch.json"
+        if saved.is_file() and "row_scope" in (sidecar := json.loads(saved.read_text())):
+            spec["sidecar"]["row_scope"] = sidecar["row_scope"]
+    return specs
 
 
 def stage_rows(args):
-    from nflsim.models.fit_minimal import REFERENCE
+    from nflsim.models.fit_minimal import REFERENCE, with_refit_tables
     specs = refit_specs(args.model_dir)
     if not (args.output / "holdout_rows.pkl").is_file():
         prepared, players, roster = load_inputs(REFERENCE, tuple(args.seasons), args.player_table, args.team_table, args.inputs)
-        save_rows(model_rows(args.model_dir, specs, prepared, players, roster, keep=holdout_games), args.output / "holdout_rows.pkl")
+        prepared = with_refit_tables(prepared, args.model_dir)
+        # Cross-fit refits give out-of-fold logits for every game; otherwise only the shared held-out fifth is unseen.
+        rows = model_rows(args.model_dir, specs, prepared, players, roster,
+                          keep=None if args.cross_fit else holdout_games, cross_fit=args.cross_fit)
+        save_rows(rows, args.output / "holdout_rows.pkl", {"cross_fit": bool(args.cross_fit)})
     season = (args.eval_season, args.eval_season)
     if not (args.output / "eval_rows_new.pkl").is_file():
         prepared, players, roster = load_inputs(args.compare_bundle, season, args.player_table, args.team_table, args.inputs)
+        prepared = with_refit_tables(prepared, args.model_dir)
         save_rows(model_rows(args.model_dir, specs, prepared, players, roster), args.output / "eval_rows_new.pkl")
     prepared, players, roster = load_inputs(args.compare_bundle, season, inputs=args.inputs)
     old_specs = json.loads((args.compare_bundle / "model_manifest.json").read_text())["models"]
@@ -619,7 +676,8 @@ def stage_cv(args):
         total = 0.0
         for fold in (0, 1):
             train, test = data.subset(folds[fold]), data.subset(folds[1 - fold])
-            effects = fit(train, game_dims, team_dims, private, args.iterations, learning_rate=args.learning_rate, log_every=50)
+            effects = fit(train, game_dims, team_dims, private, args.iterations, learning_rate=args.learning_rate, log_every=50,
+                          temperature=args.temperature)
             total += float(importance_marginal(effects, test).sum())
         record = {"config": name, "game_dims": game_dims, "team_dims": team_dims, "private": private,
                   "games": len(data.games), "heldout_log_marginal": total}
@@ -629,7 +687,9 @@ def stage_cv(args):
 
 def stage_final(args):
     output, draws = args.output, args.draws
-    data = Data(load_rows(output / "holdout_rows.pkl")[0])
+    rows, extra = load_rows(output / "holdout_rows.pkl")
+    data = Data(rows)
+    cross_fit = bool((extra or {}).get("cross_fit"))
     records = [json.loads(path.read_text()) for path in sorted(output.glob("cv_*.json"))]
     if records:
         cv = pd.DataFrame(records)
@@ -640,11 +700,18 @@ def stage_final(args):
         cv.sort_values("heldout_log_marginal", ascending=False).to_csv(output / "cv_marginal_likelihood.csv", index=False)
         print(cv.to_string(index=False), flush=True)
     game_dims, team_dims, private = CONFIGS[args.choose]
-    effects = fit(data, game_dims, team_dims, private, args.iterations, learning_rate=args.learning_rate)
+    effects = fit(data, game_dims, team_dims, private, args.iterations, learning_rate=args.learning_rate,
+                  temperature=args.temperature)
     independent = fit(data, 0, 0, False, args.iterations, learning_rate=args.learning_rate, log_every=0)
+    if args.temperature:
+        temperatures = {model: float(value.exp().detach()) for model, value in effects.log_temperature.items()}
+        write_json(output / "temperatures.json", temperatures)
+        print(f"[temperature] {temperatures}", flush=True)
     spec = effects.export()
     spec["fit"] = {"config": args.choose, "holdout_games": len(data.games), "rows": data.rows,
-                   "seasons": list(args.seasons), "holdout": "crc32(game_id) % 5 == 0 (nflsim.models.train.holdout_games)"}
+                   "seasons": list(args.seasons),
+                   "holdout": "every game, out-of-fold logits from five cross-fit networks" if cross_fit
+                   else "crc32(game_id) % 5 == 0 (nflsim.models.train.holdout_games)"}
     write_json(output / FILE_NAME, spec)
     write_dispersion(output, "holdout_independent", data, effect_logits(None, draws, len(data.games)), draws)
     write_dispersion(output, f"holdout_{args.choose}", data, effect_logits(effects, draws, len(data.games)), draws)
@@ -689,6 +756,11 @@ def main():
     parser.add_argument("--learning-rate", type=float, default=0.05)
     parser.add_argument("--draws", type=int, default=200)
     parser.add_argument("--threads", type=int)
+    parser.add_argument("--cross-fit", action="store_true",
+                        help="rows: fit on every game's out-of-fold logits from a fit_minimal --cross-fit refit")
+    parser.add_argument("--temperature", action="store_true",
+                        help="cv/final: also fit one temperature per network (base logits divided by it); the bundle's "
+                             "runtime applies it to the network's output layer")
     args = parser.parse_args()
     if args.threads:
         torch.set_num_threads(args.threads)

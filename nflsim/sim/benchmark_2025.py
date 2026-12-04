@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from nflsim import schedules
 import argparse
 import itertools
 import json
@@ -125,7 +126,7 @@ def make_collector(args, output):
             import nfl_data_py as nfl
             from nflsim.features.player_value import DEPTH_CHART_GROUP, ROSTER_GROUP
 
-            rosters = canonicalize_teams(nfl.import_weekly_rosters([self.season]))
+            rosters = canonicalize_teams(schedules.import_weekly_rosters([self.season]))
             rosters = rosters[rosters.position.map(ROSTER_GROUP).eq("DL")].copy()
             rosters["player_id"] = rosters.player_id.astype(str)
             depth = canonicalize_teams(nfl.import_depth_charts([self.season]))

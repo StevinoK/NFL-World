@@ -12,6 +12,7 @@ At simulation time, stage 2 provides stochastic residual draws via inverse CDF s
 
 from __future__ import annotations
 
+from nflsim import schedules
 import argparse
 import json
 import sys
@@ -83,7 +84,7 @@ def load_data(seasons: list[int]) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFr
     pbp = pbp[pbp["aborted_play"] == 0]
     pbp = _filter_non_meaningful_games(pbp)
 
-    rosters = nfl.import_weekly_rosters(seasons)
+    rosters = schedules.import_weekly_rosters(seasons)
     ids = nfl.import_ids()
     id_to_name = dict(zip(ids["gsis_id"], ids["name"]))
     player_stats["player_name"] = player_stats["player_id"].map(id_to_name)
@@ -578,7 +579,7 @@ def main() -> None:
     need_slots = any(m in args.models for m in ("target_selection", "rusher_selection"))
     if need_slots:
         import nfl_data_py as nfl
-        rosters = nfl.import_weekly_rosters(seasons)
+        rosters = schedules.import_weekly_rosters(seasons)
         pbp_pass, pbp_run, target_slot_cols, rusher_slot_cols = _build_skill_slot_features(
             pbp, player_stats_wide, rosters, catalog, seasons
         )

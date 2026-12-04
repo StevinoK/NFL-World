@@ -13,6 +13,8 @@ from nflsim.engine.batching import Batcher
 from nflsim.paths import canonical_hash
 from nflsim.sim.runtime import RidgeGame, RidgeRuntime
 from nflsim.engine.simulation_runtime import Player, Team
+from nflsim.features import pregame_tables
+from nflsim.sim import strength_draws
 
 _RUNTIMES = {}
 
@@ -28,6 +30,12 @@ def simulation_seed(bundle_hash, run_id, game_id, simulation, seed):
     if os.environ.get(PAIRED_SEEDS_ENV) == "1":
         return int(canonical_hash(["paired", game_id, int(simulation), int(seed)])[:8], 16)
     return int(canonical_hash([bundle_hash, run_id, game_id, int(simulation), int(seed)])[:8], 16)
+
+
+def game_week(game_id) -> tuple[int, int] | None:
+    """(season, week) from an nflverse game id such as 2026_07_KC_BUF; None for other ids."""
+    parts = str(game_id).split("_")
+    return (int(parts[0]), int(parts[1])) if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit() else None
 
 
 def get_runtime(directory, bundle_hash):
@@ -50,6 +58,9 @@ def simulate_one(task, runtime, simulation):
     torch.manual_seed(seed)
     runtime.seed(seed)
     runtime.neutral_site = bool(task.get("neutral_site", False))
+    # Pregame tables (NFLSIM_PREGAME_TABLES) for refits with pg_* inputs, keyed by the game's season and week.
+    runtime.pregame = pregame_tables.simulator_lookup()
+    runtime.game_week = game_week(task["game_id"])
     runtime.reset_nan_input_log()
     def players(snapshots):
         return [Player(str(item["name"]), str(item["position"]), str(item["player_id"]), pd.DataFrame([item["attributes"]])) for item in snapshots]
@@ -60,18 +71,25 @@ def simulate_one(task, runtime, simulation):
     else:
         home = Team(task["home_team"], players(task["home_players"]), "home", pd.Series(task["team_features"][task["home_team"]]), runtime)
         away = Team(task["away_team"], players(task["away_players"]), "away", pd.Series(task["team_features"][task["away_team"]]), runtime)
+    strength = strength_draws.settings()
+    if strength is not None:
+        # Before RidgeGame copies opponent ratings into each team's context, so the copies move with them.
+        strength_draws.apply(task["game_id"], (home, away), runtime.rng, strength)
     game = RidgeGame(away, home, str(task["roof"]), runtime)
     game.simulate_game()
     identity = {"game_id": task["game_id"], "simulation": int(simulation)}
     team_score = away.score if swapped else home.score
     synthetic_score = home.score if swapped else away.score
+    task_home, task_away = (away, home) if swapped else (home, away)
+    drive_columns = {f"{side}_{key}": value for side, team in (("home", task_home), ("away", task_away))
+                     for key, value in game.drive_summary(team).items()}
     player_rows = []
     for team in (home, away):
         for player in team.players:
             player_rows.append({**identity, "team": team.name, "player_id": player.player_id, "player_name": player.name, "position": player.position, **player.stats})
         player_rows.extend({**row, **identity} for row in team_unit_rows(team, simulation))
     output = {
-        "game_rows": [{**identity, "home_team": task["home_team"], "away_team": task["away_team"], "neutral_site": runtime.neutral_site, "home_away_swapped": swapped, "home_score": team_score, "away_score": synthetic_score, "total": team_score+synthetic_score, "spread": team_score-synthetic_score}],
+        "game_rows": [{**identity, "home_team": task["home_team"], "away_team": task["away_team"], "neutral_site": runtime.neutral_site, "home_away_swapped": swapped, "home_score": team_score, "away_score": synthetic_score, "total": team_score+synthetic_score, "spread": team_score-synthetic_score, **drive_columns}],
         "player_rows": player_rows,
         "diagnostics": [{**game.diagnostics_row(), **identity}],
         "bucket_rows": [{**row, **identity} for row in game.diagnostics_bucket_rows()],
