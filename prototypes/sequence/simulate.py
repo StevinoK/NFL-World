@@ -105,7 +105,7 @@ def valid_results(events):
 
 
 @torch.inference_mode()
-def simulate(net, ctx, present, sims, starts, kick_td, valid, seed):
+def simulate(net, ctx, present, sims, starts, kick_td, valid, seed, noise_sd=None):
     """ctx: (G, 2, ctx_dim) for [home, away]; present: (G, 2, 11) bool. Returns scores (G, sims, 2), stats
     (G, sims, 2, ROWS, len(STATS)) and diagnostics."""
     gen = torch.Generator().manual_seed(seed)
@@ -128,7 +128,13 @@ def simulate(net, ctx, present, sims, starts, kick_td, valid, seed):
     stats = torch.zeros(n, 2, ROWS, len(STATS))
     starts = torch.as_tensor(starts, dtype=torch.float32)
     absent_qb = ~present[:, :, 0]
-    fast = Fast(net, ctx)
+    # Pregame uncertainty: each simulation perturbs both teams' context once (noise_sd per feature; zero for flags
+    # and absent slots), so game-level variation does not come from play-level randomness alone.
+    rows = ctx[game]
+    if noise_sd is not None:
+        rows = rows + torch.randn(rows.shape, generator=gen) * noise_sd * (rows != 0).float()
+    fast = Fast(net, rows)
+    sim_row = torch.arange(n)
 
     def kickoff(rows, receiver):
         """Receiver gets the ball at a drawn start; a return TD scores and kicks back once."""
@@ -151,7 +157,7 @@ def simulate(net, ctx, present, sims, starts, kick_td, valid, seed):
         o_all = off
         st = torch_state((o_all == 0).float(), down, togo, yl, clock, half, ot, score.gather(1, o_all[:, None])[:, 0] - score.gather(1, 1 - o_all[:, None])[:, 0])
         same = (o_all == prev_off).float()
-        pre, h = fast.encode(game, o_all, st, prev[:, :3].long(), torch.column_stack([prev[:, 3], same, prev[:, 4]]), h)
+        pre, h = fast.encode(sim_row, o_all, st, prev[:, :3].long(), torch.column_stack([prev[:, 3], same, prev[:, 4]]), h)
         pre = [part[idx] for part in pre]
         o, g = off[idx], game[idx]
         kind = pick(fast.head(0, None, pre), generator=gen)
@@ -291,6 +297,8 @@ def main():
     parser.add_argument("--sims", type=int, default=1000)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--context-noise", type=float, default=0.0,
+                        help="per-simulation context noise, in units of each feature's SD across training team-games")
     args = parser.parse_args()
     lo, hi = map(int, args.weeks.split("-"))
     torch.set_num_threads(4)
@@ -302,6 +310,12 @@ def main():
     valid = valid_results(events[events.season < args.season])
     context = pd.read_parquet(args.data / "context.parquet").set_index(["game_id", "team"])
     columns = [c for c in context.columns]
+    noise_sd = None
+    if args.context_noise > 0:
+        train = context[context.index.get_level_values("game_id").str[:4].astype(int) < args.season]
+        sd = train[columns].where(train[columns] != 0).std().fillna(0.0)
+        sd[[c for c in columns if c.endswith("_present")]] = 0.0
+        noise_sd = torch.tensor(args.context_noise * sd.to_numpy(), dtype=torch.float32)
     slots = pd.read_parquet(args.data / "slots.parquet")
     teams = pd.read_parquet(args.data / "teams.parquet")
     starts = pd.read_parquet(args.data / "kickoff_starts.parquet")
@@ -320,7 +334,7 @@ def main():
         block = context.loc[keys, columns].to_numpy(np.float32).reshape(len(week_games), 2, -1)
         present = context.loc[keys, [f"{s}_present" for s in SLOTS]].to_numpy().reshape(len(week_games), 2, -1) > 0.5
         score, stats, diag = simulate(net, torch.from_numpy(block), torch.from_numpy(present), args.sims, starts, kick_td, valid,
-                                      args.seed + int(week))
+                                      args.seed + int(week), noise_sd)
         score, stats = score.numpy(), stats.numpy()
         player_frames, score_frames = [], []
         simulation = np.arange(args.sims)
@@ -352,7 +366,7 @@ def main():
         print(diagnostics[-1], flush=True)
     pd.DataFrame(results).to_csv(args.output / "backtest_2025_results.csv", index=False)
     (args.output / "constants.json").write_text(json.dumps({"season": args.season, "weeks": [lo, hi], "sims": args.sims,
-                                                             "model": str(args.model), "kick_return_td": float(kick_td),
+                                                             "model": str(args.model), "context_noise": args.context_noise, "kick_return_td": float(kick_td),
                                                              "diagnostics": diagnostics}, indent=1))
 
 

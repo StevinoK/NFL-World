@@ -1,0 +1,2 @@
+label,games,mean_crps_points,mean_abs_log_dispersion,mean_abs_corr_gap,mean_dependence_gain,mean_abs_real_gap
+B,451,5.426287716186253,0.04449030271247373,0.055050558845039906,0.019237479836125452,0.04366476661694498
