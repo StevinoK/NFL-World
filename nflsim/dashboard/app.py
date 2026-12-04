@@ -11,9 +11,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from nflsim.engine.fantasy import fantasy_correlation_matrix
 from nflsim.engine.defaults import DEFAULT_SIMULATION_OUTPUT_DIR
-from nflsim.sim.execution import execute_ridge_games
+from nflsim.sim import background_run
 from nflsim.features.game_inputs import (actual_roof, available_slot_players, build_real_game, load_runtime,
                                         pregame_player_snapshot, roster_for_team_week, SLOT_LIMITS)
 from nflsim.features.lineup_value import dl_assignments, lineup_values, player_value_tables
@@ -68,16 +67,8 @@ def cached_tables(artifact_dir: str, feature_hash: str):
     return players, teams
 
 
-def _format_result(frames):
-    games = pd.concat([pair[0] for pair in frames.values()], ignore_index=True)
-    players = pd.concat([pair[1] for pair in frames.values()], ignore_index=True)
-    games = games.assign(home_win=games.home_score.gt(games.away_score).astype(float))
-    summary = games.groupby(["game_id", "week", "home_team", "away_team"], as_index=False).agg(
-        simulations=("simulation", "count"), home_median=("home_score", "median"),
-        away_median=("away_score", "median"), spread_median=("spread", "median"),
-        total_median=("total", "median"), home_win_probability=("home_win", "mean"),
-    )
-    return games, players, summary
+_format_result = background_run.format_result
+output_run_directory = background_run.output_run_directory
 
 
 def _weather_override(game_row, overrides):
@@ -92,17 +83,6 @@ def default_save_folder(mode: str, week: int) -> Path:
     if mode == "League ratings":
         return DEFAULT_SIMULATION_OUTPUT_DIR / f"synthetic_home_week_{int(week):02d}"
     return ROOT / "outputs"
-
-
-def output_run_directory(save_folder: str | Path, run_id: str) -> Path:
-    name = str(run_id).strip()
-    if not name or Path(name).name != name or name in {".", ".."}:
-        raise ValueError("Run ID must be a single folder name without path separators")
-    destination = Path(save_folder).expanduser().resolve() / name
-    if destination.exists():
-        raise FileExistsError(f"Output folder already exists: {destination}")
-    destination.mkdir(parents=True, exist_ok=False)
-    return destination
 
 
 def lineup_controls(runtime, player_stats, roster, depth, team, week, kickoff, use_model_rank, key_prefix):
@@ -421,7 +401,7 @@ def main():
     save_folder = output_box.text_input("Save folder", str(default_save_folder(mode, int(week))), key=save_key, help="Where this run's results are saved. Results pages only list runs saved under nflsim/outputs.")
 
     ui.section("Run")
-    if st.button("Run Ridge simulations", type="primary", help='Start the run with the settings on this page. Stay on the page until it finishes.'):
+    if st.button("Run Ridge simulations", type="primary", help='Start the run with the settings on this page. It runs on this PC in the background, so you can leave the page and come back for the results.'):
         if backend == "Modal":
             upload_record = ROOT / "config/last_upload.json"
             if not upload_record.exists() or json.loads(upload_record.read_text()).get("bundle_hash") != bundle_hash:
@@ -456,27 +436,10 @@ def main():
         if not prepared:
             st.error("No valid Ridge games were prepared; no Bayesian fallback was attempted.")
             st.stop()
-        progress = st.progress(0.0, text="Running Ridge simulations...")
-        result = execute_ridge_games(prepared, artifact_dir, bundle_hash, backend=backend,
-                                     parallelism=parallelism, run_id=run_id,
-                                     progress=lambda done, total: progress.progress(done / total, text=f"Ridge simulations {done}/{total}"))
-        progress.empty()
-        games, player_rows, summary = _format_result(result)
-        try:
-            destination = output_run_directory(save_folder, run_id)
-        except (ValueError, OSError, FileExistsError) as error:
-            st.error(f"Cannot create Ridge output folder: {error}")
-            st.stop()
-        games.to_csv(destination / "games.csv", index=False)
-        player_rows.to_csv(destination / "players.csv", index=False)
-        summary.to_csv(destination / "summary.csv", index=False)
-        if mode != "League ratings":
-            fantasy_correlation_matrix(player_rows).to_csv(destination / "fantasy_correlation.csv")
         manifest = {
             "run_id": run_id, "season": int(season), "week": int(week),
             "mode": mode, "backend": backend, "simulations_per_game": simulations,
             "bundle_hash": bundle_hash, "feature_manifest_sha256": digest(artifact_dir / "feature_manifest.json"),
-            "games": games.game_id.astype(str).unique().tolist(),
             "fantasy_scoring": "game_sim_fantasy.add_fantasy_points",
             "weather_forecast": {"source": "Open-Meteo", "fetched_on": sorted(set(forecast.fetched_on.astype(str))), "games": len(forecast)},
             "player_value": {"custom_lineup_pv": lineup_pv, "pv_overrides": custom_pv,
@@ -486,18 +449,74 @@ def main():
                 if mode == "League ratings" else "not applicable"
             ),
         }
-        (destination / "run_manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
-        st.session_state["ridge_last_run"] = str(destination)
+        try:
+            job = background_run.start_job(prepared, artifact_dir=artifact_dir, bundle_hash=bundle_hash, backend=backend,
+                                           parallelism=parallelism, run_id=run_id, save_folder=save_folder, mode=mode,
+                                           manifest=manifest)
+        except (ValueError, OSError, FileExistsError) as error:
+            st.error(f"Cannot start the run: {error}")
+            st.stop()
+        st.session_state["ridge_job"] = str(job)
+
+    job_panel()
+
+
+def job_label(job: Path) -> str:
+    info, state = background_run.job_info(job), background_run.status(job)
+    when = str(info.get("created", ""))[5:16].replace("T", " ")
+    return f"{info.get('run_id', job.name)} · {state.get('state', '?')} · {when}"
+
+
+@st.fragment(run_every=2)
+def job_progress(job: str) -> None:
+    """Live progress while a run is going; redraws the page once when it ends."""
+    state = background_run.status(Path(job))
+    if state.get("state") != background_run.RUNNING:
+        st.rerun()
+    total = int(state.get("total") or background_run.job_info(Path(job)).get("simulations") or 0)
+    done = int(state.get("done") or 0)
+    st.progress(min(done / total, 1.0) if total else 0.0, text=f"Ridge simulations {done:,}/{total:,}")
+    if st.button("Cancel run", key=f"cancel_{Path(job).name}", help="Stops this run and its workers. Nothing is saved."):
+        background_run.cancel(Path(job))
+        st.rerun()
+
+
+def job_panel() -> None:
+    """The newest simulator run (or one picked from recent runs): progress while it runs, results when it's done.
+    Runs live in their own process, so this works after leaving the page or reopening it on another device."""
+    jobs = background_run.recent_jobs()
+    if not jobs:
+        return
+    by_name = {str(job): job for job in jobs}
+    started_here = st.session_state.get("ridge_job")
+    default = started_here if started_here in by_name else str(jobs[0])
+    chosen = st.selectbox("Simulator run", list(by_name), index=list(by_name).index(default), format_func=lambda key: job_label(by_name[key]),
+                          key="ridge_job_pick", help="Runs keep going if you leave this page. The newest is shown first.")
+    job = by_name[chosen]
+    info, state = background_run.job_info(job), background_run.status(job)
+    if state.get("state") == background_run.RUNNING:
+        st.caption("Running on this PC. You can leave this page or lock your phone; come back for the results.")
+        job_progress(str(job))
+    elif state.get("state") == background_run.DONE:
+        destination = Path(state["destination"])
+        try:
+            games, player_rows, summary = background_run.load_results(destination)
+        except OSError as error:
+            st.warning(f"The run finished but its output folder can't be read: {error}")
+            return
         st.success(f"Wrote Ridge simulation outputs to {destination}")
-        if mode == "League ratings":
+        if info.get("mode") == "League ratings":
             table = team_table(games)
             results_panel(table, player_rows[player_rows.team.isin(table.team)])
         else:
             results_panel(summary, player_rows)
-
-    last_run = st.session_state.get("ridge_last_run")
-    if last_run:
-        st.caption(f"Last Ridge output folder: {last_run}")
+    elif state.get("state") == background_run.CANCELLED:
+        st.info("This run was cancelled; nothing was saved.")
+    else:
+        st.error(f"This run failed: {state.get('error', 'unknown error')}")
+        if state.get("traceback"):
+            with st.expander("Details"):
+                st.code(state["traceback"])
 
 
 if __name__ == "__main__":
