@@ -42,11 +42,21 @@ def state_features(home, down, togo, yardline, clock, second_half, ot, score_dif
 
 
 class Net(nn.Module):
-    def __init__(self, ctx_dim, hidden=256, dropout=0.1):
+    """latent > 0 adds a per-team-game latent effect (a variational random effect): each event also gets the
+    offense's and the defense's latent vectors. In training an encoder infers them from the whole game; in
+    simulation they are drawn from the N(0, I) prior, once per team and game."""
+
+    def __init__(self, ctx_dim, hidden=256, dropout=0.1, latent=0):
         super().__init__()
+        self.latent = latent
         self.prev_type, self.prev_who, self.prev_res = nn.Embedding(N_TYPE + 1, 16), nn.Embedding(N_WHO + 1, 16), nn.Embedding(N_RES + 1, 8)
         self.cur_type, self.cur_who, self.cur_res = nn.Embedding(N_TYPE, 16), nn.Embedding(N_WHO, 16), nn.Embedding(N_RES, 8)
-        in_dim = ctx_dim + TEAM_DIM + STATE_DIM + 16 + 16 + 8 + 3
+        in_dim = ctx_dim + TEAM_DIM + STATE_DIM + 16 + 16 + 8 + 3 + 2 * latent
+        if latent:
+            self.enc_type, self.enc_who, self.enc_res = nn.Embedding(N_TYPE, 8), nn.Embedding(N_WHO, 8), nn.Embedding(N_RES, 8)
+            self.enc_in = nn.Sequential(nn.Linear(ctx_dim + TEAM_DIM + STATE_DIM + 24 + 4, 128), nn.GELU())
+            self.enc_gru = nn.GRU(128, 128, batch_first=True, bidirectional=True)
+            self.enc_out = nn.Linear(4 * 128, 2 * latent)
         self.inp = nn.Sequential(nn.Linear(in_dim, hidden), nn.GELU(), nn.Dropout(dropout), nn.Linear(hidden, hidden))
         self.gru = nn.GRU(hidden, hidden, batch_first=True)
         base = 2 * hidden
@@ -60,13 +70,35 @@ class Net(nn.Module):
         self.yards_head = head(40, N_YARDS)
         self.clock_head = head(24, CLOCK_BINS)
 
-    def encode(self, ctx, dctx, state, prev, h=None):
+    def encode(self, ctx, dctx, state, prev, h=None, z_off=None, z_def=None):
         """prev: (..., 6) = prev type, who, result, yards/20, same offense, clock bin/16."""
-        x = torch.cat([ctx, dctx, state, self.prev_type(prev[..., 0].long()), self.prev_who(prev[..., 1].long()),
-                       self.prev_res(prev[..., 2].long()), prev[..., 3:6]], -1)
+        parts = [ctx, dctx, state, self.prev_type(prev[..., 0].long()), self.prev_who(prev[..., 1].long()),
+                 self.prev_res(prev[..., 2].long()), prev[..., 3:6]]
+        if self.latent:
+            parts += [z_off, z_def]
+        x = torch.cat(parts, -1)
         u = self.inp(x)
         out, h = self.gru(u, h)
         return torch.cat([out, u], -1), h
+
+    def infer(self, b):
+        """Posterior mean and log variance of each side's latent, (games, 2, latent), from the whole game."""
+        outcome = torch.stack([b["yards"].float() + YARDS_MIN, b["clock"].float(), b["qb"].float(), b["censored"]], -1)
+        outcome = outcome * torch.tensor([1 / 20, 1 / 16, 1.0, 1.0])
+        outcome[..., 0] = outcome[..., 0] * b["has_yards"]
+        e = self.enc_in(torch.cat([b["ctx"], b["dctx"], b["state"], self.enc_type(b["type"]), self.enc_who(b["who"]),
+                                   self.enc_res(b["res"]), outcome], -1))
+        lengths = b["mask"].sum(1).long()
+        packed = nn.utils.rnn.pack_padded_sequence(e, lengths, batch_first=True, enforce_sorted=False)
+        out, _ = self.enc_gru(packed)
+        out, _ = nn.utils.rnn.pad_packed_sequence(out, batch_first=True, total_length=e.shape[1])
+        pooled = []
+        for side in (0, 1):
+            weight = (b["mask"] * (b["side"] == side).float()).unsqueeze(-1)
+            pooled.append((out * weight).sum(1) / weight.sum(1).clamp(min=1))
+        params = torch.stack([self.enc_out(torch.cat([pooled[0], pooled[1]], -1)), self.enc_out(torch.cat([pooled[1], pooled[0]], -1))], 1)
+        mu, logvar = params.split(self.latent, -1)
+        return mu, logvar.clamp(-8, 4)
 
     def heads(self, z, kind, who, qb, res):
         t, w, r = self.cur_type(kind), self.cur_who(who), self.cur_res(res)
@@ -94,7 +126,7 @@ def game_tensors(events, context):
         prev = np.column_stack([np.r_[START_TYPE, ev.type.to_numpy()[:-1]], np.r_[START_WHO, ev.who.to_numpy()[:-1]],
                                 np.r_[START_RES, ev.result.to_numpy()[:-1]], np.r_[0, ev.yards.to_numpy()[:-1]] / 20, same,
                                 np.r_[0, ev.clock_bin.to_numpy()[:-1]] / 16]).astype(np.float32)
-        games.append({"game_id": game_id, "season": int(ev.season.iat[0]), "ctx": off, "dctx": dfn, "state": state, "prev": prev,
+        games.append({"game_id": game_id, "season": int(ev.season.iat[0]), "side": (ev.offense.to_numpy() != teams[0]).astype(np.int64), "ctx": off, "dctx": dfn, "state": state, "prev": prev,
                       "type": ev.type.to_numpy(np.int64), "who": ev.who.to_numpy(np.int64), "qb": ev.qb1_threw.to_numpy(np.int64),
                       "res": ev.result.to_numpy(np.int64), "yards": (ev.yards.to_numpy() - YARDS_MIN).astype(np.int64),
                       "has_yards": ev.has_yards.to_numpy(np.float32), "clock": ev.clock_bin.to_numpy(np.int64),
@@ -111,7 +143,7 @@ def batch(games):
         for i, g in enumerate(games):
             array[i, :len(g[key])] = g[key]
         out[key] = torch.from_numpy(array)
-    for key in ("type", "who", "qb", "res", "yards", "clock", "has_yards", "censored"):
+    for key in ("type", "who", "qb", "res", "yards", "clock", "has_yards", "censored", "side"):
         array = np.zeros((n, length), np.float32 if key in ("has_yards", "censored") else np.int64)
         for i, g in enumerate(games):
             array[i, :len(g[key])] = g[key]
@@ -123,8 +155,16 @@ def batch(games):
     return out
 
 
-def losses(net, b):
-    z, _ = net.encode(b["ctx"], b["dctx"], b["state"], b["prev"])
+def losses(net, b, beta=1.0):
+    kl = None
+    z_off = z_def = None
+    if net.latent:
+        mu, logvar = net.infer(b)
+        sample = mu + torch.exp(0.5 * logvar) * torch.randn_like(mu)
+        index = b["side"].unsqueeze(-1).expand(-1, -1, net.latent)
+        z_off, z_def = sample.gather(1, index), sample.gather(1, 1 - index)
+        kl = 0.5 * (mu ** 2 + logvar.exp() - 1 - logvar).sum()
+    z, _ = net.encode(b["ctx"], b["dctx"], b["state"], b["prev"], z_off=z_off, z_def=z_def)
     out = net.heads(z, b["type"], b["who"], b["qb"], b["res"])
     ce = nn.functional.cross_entropy
     mask, kind = b["mask"], b["type"]
@@ -145,7 +185,13 @@ def losses(net, b):
              "yards": yards_part, "clock": masked("clock", b["clock"], torch.ones_like(mask))}
     # Sum of per-event log losses: every head weighted by how often it is used.
     total = sum(value * count for value, count in parts.values()) / mask.sum()
-    return total, {name: float(value.detach()) for name, (value, _) in parts.items()}
+    report = {name: float(value.detach()) for name, (value, _) in parts.items()}
+    if kl is not None:
+        # The ELBO per event: reconstruction plus the KL of both teams' latents, spread over the game's events.
+        report["kl_per_team_game"] = float(kl.detach()) / (2 * len(mask))
+        report["elbo"] = float((total + kl / mask.sum()).detach())
+        total = total + beta * kl / mask.sum()
+    return total, report
 
 
 def main():
@@ -156,6 +202,8 @@ def main():
     parser.add_argument("--hidden", type=int, default=256)
     parser.add_argument("--batch", type=int, default=32)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--latent", type=int, default=0, help="size of the per-team-game latent effect (0 = none)")
+    parser.add_argument("--anneal", type=int, default=5, help="epochs over which the KL weight rises to 1")
     args = parser.parse_args()
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
@@ -166,7 +214,7 @@ def main():
     train = [g for g in games if g["season"] in TRAIN_SEASONS]
     valid = [g for g in games if g["season"] in VALID_SEASONS]
     ctx_dim = train[0]["ctx"].shape[1]
-    net = Net(ctx_dim, args.hidden)
+    net = Net(ctx_dim, args.hidden, latent=args.latent)
     optimizer = torch.optim.AdamW(net.parameters(), lr=2e-3, weight_decay=1e-4)
     steps = args.epochs * int(np.ceil(len(train) / args.batch))
     scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=2e-3, total_steps=steps, pct_start=0.1)
@@ -178,7 +226,8 @@ def main():
         net.train()
         order = rng.permutation(len(train))
         for i in range(0, len(order), args.batch):
-            loss, _ = losses(net, batch([train[j] for j in order[i:i + args.batch]]))
+            beta = min(1.0, (epoch + i / len(order)) / args.anneal) if args.latent else 1.0
+            loss, _ = losses(net, batch([train[j] for j in order[i:i + args.batch]]), beta)
             optimizer.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -191,10 +240,11 @@ def main():
         parts = {k: round(float(np.mean([r[1][k] for r in results])), 4) for k in results[0][1]}
         history.append({"epoch": epoch, "valid": total, **parts, "seconds": round(time.time() - started)})
         print(history[-1], flush=True)
-        if total < best:
+        # With a latent, only epochs at full KL weight are candidates (the validation loss is the full ELBO).
+        if total < best and (not args.latent or epoch >= args.anneal):
             best = total
             torch.save(net.state_dict(), args.output / "net.pt")
-    (args.output / "meta.json").write_text(json.dumps({"ctx_dim": ctx_dim, "hidden": args.hidden, "history": history}, indent=1))
+    (args.output / "meta.json").write_text(json.dumps({"ctx_dim": ctx_dim, "hidden": args.hidden, "latent": args.latent, "history": history}, indent=1))
 
 
 if __name__ == "__main__":

@@ -58,14 +58,19 @@ class Fast:
     """The trained net rearranged for sampling: every first-layer weight on a categorical input becomes a lookup
     table, and the team context's contribution is computed once per game and offense. Same function as Net."""
 
-    def __init__(self, net, ctx):
+    def __init__(self, net, ctx, latent=None):
+        """ctx: (rows, 2, ctx_dim) for [home, away]; latent: (rows, 2, k) or None."""
         self.net = net
         hidden, cd = net.gru.hidden_size, ctx.shape[-1]
         w, b = net.inp[0].weight, net.inp[0].bias
         at = cd + TEAM_DIM + STATE_DIM
         offense = ctx @ w[:, :cd].T + b
         defense = ctx[..., :TEAM_DIM] @ w[:, cd:cd + TEAM_DIM].T
-        self.team = torch.stack([offense[:, 0] + defense[:, 1], offense[:, 1] + defense[:, 0]], 1)   # (G, 2 offenses, H)
+        if net.latent:
+            k = net.latent
+            offense = offense + latent @ w[:, at + 43:at + 43 + k].T
+            defense = defense + latent @ w[:, at + 43 + k:at + 43 + 2 * k].T
+        self.team = torch.stack([offense[:, 0] + defense[:, 1], offense[:, 1] + defense[:, 0]], 1)   # (rows, 2 offenses, H)
         self.w_state = w[:, cd + TEAM_DIM:at].T
         self.prev_type = net.prev_type.weight @ w[:, at:at + 16].T
         self.prev_who = net.prev_who.weight @ w[:, at + 16:at + 32].T
@@ -105,7 +110,7 @@ def valid_results(events):
 
 
 @torch.inference_mode()
-def simulate(net, ctx, present, sims, starts, kick_td, valid, seed, noise_sd=None):
+def simulate(net, ctx, present, sims, starts, kick_td, valid, seed, noise_sd=None, latent_scale=1.0):
     """ctx: (G, 2, ctx_dim) for [home, away]; present: (G, 2, 11) bool. Returns scores (G, sims, 2), stats
     (G, sims, 2, ROWS, len(STATS)) and diagnostics."""
     gen = torch.Generator().manual_seed(seed)
@@ -133,7 +138,9 @@ def simulate(net, ctx, present, sims, starts, kick_td, valid, seed, noise_sd=Non
     rows = ctx[game]
     if noise_sd is not None:
         rows = rows + torch.randn(rows.shape, generator=gen) * noise_sd * (rows != 0).float()
-    fast = Fast(net, rows)
+    # Latent game effects: one prior draw per team and simulation, held for the whole game.
+    latent = torch.randn(n, 2, net.latent, generator=gen) * latent_scale if net.latent else None
+    fast = Fast(net, rows, latent)
     sim_row = torch.arange(n)
 
     def kickoff(rows, receiver):
@@ -303,7 +310,7 @@ def main():
     lo, hi = map(int, args.weeks.split("-"))
     torch.set_num_threads(4)
     meta = json.loads((args.model / "meta.json").read_text())
-    net = Net(meta["ctx_dim"], meta["hidden"])
+    net = Net(meta["ctx_dim"], meta["hidden"], latent=meta.get("latent", 0))
     net.load_state_dict(torch.load(args.model / "net.pt"))
     net.eval()
     events = pd.read_parquet(args.data / "events.parquet", columns=["season", "type", "result"])
