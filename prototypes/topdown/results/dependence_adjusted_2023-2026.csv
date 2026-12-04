@@ -1,0 +1,22 @@
+pair,observed,se,perfect_model_observed,sim_rank_corr,raw_gap,metric_artifact,real_gap
+QB1.passing_yards x WR1.receiving_yards,0.449,0.018,0.375,0.378,-0.07,0.003,-0.074
+QB1.passing_yards x WR2.receiving_yards,0.351,0.022,0.289,0.304,-0.047,0.015,-0.062
+QB1.passing_yards x TE1.receiving_yards,0.329,0.021,0.281,0.287,-0.042,0.007,-0.049
+WR1.receiving_yards x WR2.receiving_yards,-0.005,0.021,-0.069,-0.066,-0.061,0.004,-0.064
+WR1.receiving_yards x TE1.receiving_yards,-0.002,0.023,-0.067,-0.052,-0.051,0.015,-0.066
+QB1.passing_touchdowns x WR1.receiving_touchdowns,0.328,0.021,0.321,0.425,0.097,0.104,-0.007
+QB1.passing_yards x RB1.rushing_yards,-0.051,0.022,-0.119,-0.114,-0.063,0.005,-0.068
+QB1.pass_attempts x team.rushing_attempts,-0.281,0.022,-0.29,-0.322,-0.041,-0.032,-0.009
+QB1.sacks x QB1.passing_yards,0.045,0.025,0.014,-0.006,-0.05,-0.02,-0.03
+QB1.interceptions x team.win,-0.209,0.022,-0.215,-0.272,-0.064,-0.058,-0.006
+QB1.passing_yards x team.points,0.406,0.021,0.351,0.34,-0.066,-0.011,-0.056
+RB1.rushing_yards x team.points,0.304,0.018,0.277,0.266,-0.039,-0.011,-0.027
+RB1.rushing_touchdowns x team.points,0.32,0.02,0.253,0.314,-0.006,0.061,-0.067
+QB1.passing_yards x team.win,0.085,0.022,0.043,0.057,-0.029,0.014,-0.042
+QB1.pass_attempts x team.win,-0.122,0.025,-0.171,-0.234,-0.112,-0.063,-0.048
+team.rushing_attempts x team.win,0.367,0.02,0.421,0.53,0.163,0.109,0.054
+RB1.rushing_yards x team.win,0.225,0.022,0.199,0.239,0.014,0.039,-0.026
+team.points x opp.team.points,-0.002,0.033,0.024,0.025,0.027,0.001,0.026
+QB1.passing_yards x opp.QB1.passing_yards,0.107,0.034,0.121,0.109,0.001,-0.013,0.014
+QB1.pass_attempts x opp.team.points,0.212,0.023,0.227,0.247,0.035,0.02,0.015
+team.rushing_attempts x opp.team.points,-0.341,0.02,-0.343,-0.355,-0.015,-0.012,-0.002

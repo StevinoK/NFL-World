@@ -11,6 +11,7 @@ Supporting folders:
 
 - `data/cache/` is the shared nflverse play-by-play cache (by season).
 - `docs/2026-10-model-review.md` records the October 2026 model changes and their out-of-sample results.
+- `prototypes/topdown/` is a standalone test of a team-totals-then-player-shares simulator scored with `nflsim.sim.joint_outcomes` (see its README for results).
 - `archive/` holds earlier approaches that are no longer on the main path (see [archive/README.md](archive/README.md)).
 
 ## Weekly workflow

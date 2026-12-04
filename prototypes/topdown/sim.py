@@ -250,7 +250,7 @@ def analog_features(games):
     return np.column_stack([margin / 7.0, total / 10.0])
 
 
-def run(data_dir, season, weeks, sims, out_dir, k_analogs=250, seed=0, first_history=2017):
+def run(data_dir, season, weeks, sims, out_dir, k_analogs=250, seed=0, first_history=2017, overrides=None):
     data_dir, out_dir = Path(data_dir), Path(out_dir)
     seasons = range(first_history - 1, season + 1)
     rows = d.plays(d.load_pbp(data_dir, seasons))
@@ -264,6 +264,8 @@ def run(data_dir, season, weeks, sims, out_dir, k_analogs=250, seed=0, first_his
     fit_teams = teams[teams.season.isin(train_seasons[-3:])]
     fit_slots = slots(roster, roles, fit_teams)
     constants = fit_constants(rows, teams, players, fit_slots, train_seasons[-3:])
+    for key, factor in (overrides or {}).items():  # multiplies a fitted constant, for sensitivity tests
+        constants[key] = constants[key] * factor
 
     games = game_table(means)
     games = games[games.season >= first_history].reset_index(drop=True)
@@ -311,7 +313,7 @@ def run(data_dir, season, weeks, sims, out_dir, k_analogs=250, seed=0, first_his
         pd.concat(player_frames, ignore_index=True).round(2).to_csv(raw / f"{name}_players.csv", index=False)
         pd.concat(score_frames, ignore_index=True).to_csv(raw / f"{name}.csv", index=False)
     pd.DataFrame(results).to_csv(out_dir / "backtest_2025_results.csv", index=False)
-    (out_dir / "constants.json").write_text(json.dumps({"season": season, "weeks": list(map(int, weeks)), "sims": sims, "k_analogs": k_analogs, **constants}, indent=1))
+    (out_dir / "constants.json").write_text(json.dumps({"season": season, "weeks": list(map(int, weeks)), "sims": sims, "k_analogs": k_analogs, "overrides": overrides or {}, **constants}, indent=1))
     return constants
 
 
@@ -324,9 +326,11 @@ def main():
     parser.add_argument("--analogs", type=int, default=250)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--scale", action="append", default=[], help="constant=factor, e.g. alpha_targets=2 (sensitivity tests)")
     args = parser.parse_args()
+    overrides = {key: float(value) for key, value in (item.split("=") for item in args.scale)}
     first, last = (int(x) for x in args.weeks.split("-")) if "-" in args.weeks else (int(args.weeks),) * 2
-    constants = run(args.data, args.season, range(first, last + 1), args.sims, args.output, args.analogs, args.seed)
+    constants = run(args.data, args.season, range(first, last + 1), args.sims, args.output, args.analogs, args.seed, overrides=overrides)
     print(json.dumps({k: v for k, v in constants.items() if not k.endswith("loglik")}, indent=1))
 
 
