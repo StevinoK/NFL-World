@@ -207,7 +207,6 @@ def results_panel(summary, player_rows):
         tiles[2].metric(f"{game.home_team} win", f"{game.home_win_probability:.1%}")
         tiles[3].metric("Spread (home - away)", f"{game.spread_median:+.1f}")
         tiles[4].metric("Total", f"{game.total_median:.1f}")
-    number = st.column_config.NumberColumn
     st.dataframe(
         ui.styled_frame(
             summary,
@@ -219,6 +218,29 @@ def results_panel(summary, player_rows):
             "away_median": "Away pts", "spread_median": "Spread (home)", "total_median": "Total", "home_win_probability": "Home win",
         },
     )
+    fantasy_table(player_rows)
+
+
+def ratings_panel(table, player_rows):
+    """League ratings: one row per rated team (``team_table``), every opponent at a neutral site."""
+    ui.section("Results")
+    st.dataframe(
+        ui.styled_frame(
+            table,
+            {"points_for": ui.number, "points_against": ui.number, "margin_mean": ui.signed, "margin_median": ui.signed,
+             "total_median": ui.number, "win_probability": ui.percent},
+            {"margin_mean": (0.0, ui.SPREAD_SCALE), "win_probability": (0.5, ui.WIN_SCALE)},
+        ),
+        hide_index=True, width="stretch", column_config={
+            "team": "Team", "simulations": "Sims", "points_for": "Pts for", "points_against": "Pts against",
+            "margin_mean": "Margin (mean)", "margin_median": "Margin (median)", "total_median": "Total", "win_probability": "Win",
+        },
+    )
+    fantasy_table(player_rows)
+
+
+def fantasy_table(player_rows):
+    number = st.column_config.NumberColumn
     fantasy = (player_rows.groupby(["team", "position", "player_name"], as_index=False).fantasy_points.mean()
                .sort_values("fantasy_points", ascending=False))
     st.dataframe(fantasy, hide_index=True, width="stretch", column_config={
@@ -507,7 +529,7 @@ def job_panel() -> None:
         st.success(f"Wrote Ridge simulation outputs to {destination}")
         if info.get("mode") == "League ratings":
             table = team_table(games)
-            results_panel(table, player_rows[player_rows.team.isin(table.team)])
+            ratings_panel(table, player_rows[player_rows.team.isin(table.team)])
         else:
             results_panel(summary, player_rows)
     elif state.get("state") == background_run.CANCELLED:
