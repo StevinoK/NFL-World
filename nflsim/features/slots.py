@@ -36,7 +36,7 @@ def eligible(roster: pd.DataFrame, keys=("game_id", "team")) -> pd.DataFrame:
     return rows
 
 
-def rank_slots(roster: pd.DataFrame, keys=("game_id", "team")) -> pd.DataFrame:
+def rank_slots(roster: pd.DataFrame, keys=("game_id", "team"), limits=None) -> pd.DataFrame:
     """Return the slotted rows of `roster` with a `slot` column (QB1, WR1..WR4, RB1..RB3, TE1..TE3)."""
     keys = list(keys)
     rows = eligible(roster, keys)
@@ -49,7 +49,7 @@ def rank_slots(roster: pd.DataFrame, keys=("game_id", "team")) -> pd.DataFrame:
     rows = rows.assign(_score=score, _depth=depth, player_id=rows.player_id.astype(str))
     rows = rows.sort_values([*keys, "position", "_score", "_depth", "player_id"], ascending=[*[True]*len(keys), True, False, True, True])
     rows["rank"] = rows.groupby([*keys, "position"]).cumcount() + 1
-    rows = rows[rows["rank"] <= rows.position.map(SLOT_LIMITS)]
+    rows = rows[rows["rank"] <= rows.position.map(limits or SLOT_LIMITS)]
     rows["slot"] = rows.position + rows["rank"].astype(str)
     return rows.drop(columns=["_score", "_depth"])
 

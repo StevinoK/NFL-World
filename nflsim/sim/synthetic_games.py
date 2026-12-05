@@ -18,7 +18,7 @@ import pandas as pd
 from nflsim.engine.chunk_execution import serialize_players
 from nflsim.sim.execution import RidgePreparedGame, execute_ridge_games
 from nflsim.features.game_inputs import (
-    make_players_from_assignments, pregame_team_snapshot, rest_before, roster_for_team_week, slot_assignments,
+    add_full_roster, make_players_from_assignments, pregame_team_snapshot, rest_before, roster_for_team_week, slot_assignments,
 )
 from nflsim.features.builder import canonicalize_teams
 from nflsim.features.lineup_value import OPPONENT_ALIASES, apply_lineup_value, dl_assignments, lineup_values, player_value_tables
@@ -79,6 +79,7 @@ def prepare_league_team(runtime: RidgeRuntime, player_stats: pd.DataFrame, team_
             row[column] = value
     slots = assignments or slot_assignments(roster, depth, team, int(week), kickoff, player_stats, use_model_rank=use_model_rank)
     players = make_players_from_assignments(runtime, player_stats, slots, kickoff, player_overrides)
+    players = add_full_roster(players, runtime, player_stats, roster, depth, team, int(week), kickoff, slots)
     tables = player_value_tables(runtime)
     if tables is not None:
         if dl is None:

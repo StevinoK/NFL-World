@@ -33,7 +33,7 @@ from nflsim.engine.model_architecture import (
 from nflsim.engine.ngmm_model import NGMMModel
 from nflsim.engine.defaults import artifact_dir
 from nflsim.engine.game_effects import GameEffects
-from nflsim.engine import injected_inputs, rules
+from nflsim.engine import full_roster, injected_inputs, rules
 from nflsim.features.goal_line import GOAL_CAPPED_MODELS, GOAL_LINE_COLUMNS, goal_line_inputs
 
 
@@ -94,6 +94,7 @@ class CascadeModelWrapper:
         return float(self.bin_edges[bin_idx] + frac * bin_width)
 
 
+OFFENSIVE_SNAPS = {"rush", "complete_pass", "incomplete_pass", "interception", "sack"}
 SKILL_SLOT_ORDER = ["QB1", "WR1", "WR2", "WR3", "WR4", "RB1", "RB2", "RB3", "TE1", "TE2", "TE3"]
 ROOF_TYPE = {
     "ARI": "dome",
@@ -1275,7 +1276,8 @@ class Play:
         play_pred_columns.extend(dc)
         play_pred_columns.extend(pregame_c)
         if "passer_columns" in runtime.column_dict.get("play", []):
-            qb1 = next((player for player in offense.players if player.position == "QB1"), None)
+            qb1 = (full_roster.current_qb(offense) if full_roster.enabled()
+                   else next((player for player in offense.players if player.position == "QB1"), None))
             if qb1 is None:
                 raise ValueError(f"No QB1 available for play selection on {offense.name}")
             play_pred_columns.extend(qb1.value(col) for col in runtime.passer_columns)
@@ -1291,7 +1293,7 @@ class Play:
         # special-teams decisions. This keeps core model behavior while preventing
         # unrealistic early-down punts/field goals and improving 4th-down realism.
         play_type = np.random.choice(["kick", "pass", "punt", "run"], p=play_selection[0, :])
-        if not is_pat and rules.model_play_calls():
+        if not is_pat and (rules.model_play_calls() or (self.down == 4 and rules.model_fourth_down_calls())):
             # Experiment: the play model decides kicks and punts on every down; only impossible calls are redrawn.
             if rules.impossible_play_call(play_type, self.down, self.yardline):
                 play_type = np.random.choice(
@@ -1396,7 +1398,8 @@ class Play:
             return
 
         if play_type == "pass":
-            qb = offense.get_random_player("QB")
+            roster = full_roster.settings()
+            qb = full_roster.current_qb(offense) if roster is not None else offense.get_random_player("QB")
             if qb is None:
                 raise ValueError(f"No QB available for {offense.name}")
             passer_c = [qb.value(col) for col in runtime.passer_columns]
@@ -1420,35 +1423,39 @@ class Play:
             )
             air_yards = min(np.random.choice(runtime.bin_dict["ay"]["0"], p=air_yards_prob[0, :]), 100 - self.yardline)
 
-            receiver_selection_columns = gc.copy()
-            receiver_selection_columns.append(air_yards)
-            receiver_selection_columns.extend(list(offense.wr_embed))
-            target_row: Dict[str, object] = dict(zip(runtime.game_state_cols, gc))
-            target_row["air_yards"] = air_yards
-            for index, column in enumerate(runtime.target_embed_columns):
-                target_row[column] = float(offense.wr_embed[index]) if index < len(offense.wr_embed) else 0.0
-            filled_positions: List[str] = []
-            for player in offense.players:
-                for feature in runtime.receiver_columns:
-                    target_row[f"{feature}_{player.position}"] = player.value(feature)
-                filled_positions.append(player.position)
-            for position in [slot for slot in SKILL_SLOT_ORDER if slot not in filled_positions]:
-                for feature in runtime.receiver_columns:
-                    target_row[f"{feature}_{position}"] = np.nan
-            for column, value in zip(runtime.pregame_context_columns, pregame_c):
-                target_row[column] = value
-            for column, value in zip(runtime.qb_context_columns, qbc):
-                target_row[column] = value
-            target = PlayRow(target_row)
-            target_logits = runtime.forward_model_logits("target", target, base_row, latent_draw=offense.target_latent)
-            target = F.softmax(target_logits, dim=1).detach().numpy()
-            wr = None
-            while wr is None:
-                target_slot = np.random.choice(SKILL_SLOT_ORDER, p=target[0, :])
+            if roster is not None:
+                wr = roster.pick(offense, "target", [air_yards, self.down, self.distance, 100 - self.yardline,
+                                                      offense.score - defense.score, self.game.game_seconds()])
+            else:
+                receiver_selection_columns = gc.copy()
+                receiver_selection_columns.append(air_yards)
+                receiver_selection_columns.extend(list(offense.wr_embed))
+                target_row: Dict[str, object] = dict(zip(runtime.game_state_cols, gc))
+                target_row["air_yards"] = air_yards
+                for index, column in enumerate(runtime.target_embed_columns):
+                    target_row[column] = float(offense.wr_embed[index]) if index < len(offense.wr_embed) else 0.0
+                filled_positions: List[str] = []
                 for player in offense.players:
-                    if player.position == target_slot:
-                        wr = player
-                        break
+                    for feature in runtime.receiver_columns:
+                        target_row[f"{feature}_{player.position}"] = player.value(feature)
+                    filled_positions.append(player.position)
+                for position in [slot for slot in SKILL_SLOT_ORDER if slot not in filled_positions]:
+                    for feature in runtime.receiver_columns:
+                        target_row[f"{feature}_{position}"] = np.nan
+                for column, value in zip(runtime.pregame_context_columns, pregame_c):
+                    target_row[column] = value
+                for column, value in zip(runtime.qb_context_columns, qbc):
+                    target_row[column] = value
+                target = PlayRow(target_row)
+                target_logits = runtime.forward_model_logits("target", target, base_row, latent_draw=offense.target_latent)
+                target = F.softmax(target_logits, dim=1).detach().numpy()
+                wr = None
+                while wr is None:
+                    target_slot = np.random.choice(SKILL_SLOT_ORDER, p=target[0, :])
+                    for player in offense.players:
+                        if player.position == target_slot:
+                            wr = player
+                            break
             receiver_c = [wr.value(col) for col in runtime.receiver_columns]
 
             sack_pred_columns = gc.copy()
@@ -1662,29 +1669,12 @@ class Play:
 
         elif play_type == "run":
             self.type = "rush"
-            rusher_row: Dict[str, object] = dict(zip(runtime.game_state_cols, gc))
-            for index, column in enumerate(runtime.running_embed_columns):
-                rusher_row[column] = float(offense.rb_embed[index]) if index < len(offense.rb_embed) else 0.0
-            filled_positions = []
-            for player in offense.players:
-                for feature in runtime.rusher_columns:
-                    rusher_row[f"{feature}_{player.position}"] = player.value(feature)
-                filled_positions.append(player.position)
-            for position in [slot for slot in SKILL_SLOT_ORDER if slot not in filled_positions]:
-                for feature in runtime.rusher_columns:
-                    rusher_row[f"{feature}_{position}"] = np.nan
-            for column, value in zip(runtime.pregame_context_columns, pregame_c):
-                rusher_row[column] = value
-            rusher = PlayRow(rusher_row)
-            rusher_logits = runtime.forward_model_logits("rusher", rusher, base_row, latent_draw=offense.rusher_latent)
-            rusher = F.softmax(rusher_logits, dim=1).detach().numpy()
-            rb = None
-            while rb is None:
-                target_slot = np.random.choice(SKILL_SLOT_ORDER, p=rusher[0, :])
-                for player in offense.players:
-                    if player.position == target_slot:
-                        rb = player
-                        break
+            roster = full_roster.settings()
+            if roster is not None:
+                rb = roster.pick(offense, "rusher", [self.down, self.distance, 100 - self.yardline,
+                                                     offense.score - defense.score, self.game.game_seconds()])
+            else:
+                rb = self._slot_rusher(runtime, offense, gc, pregame_c, base_row)
             rusher_c = [rb.value(col) for col in runtime.rusher_columns]
             rush_columns = gc.copy()
             rush_columns.extend(dc)
@@ -1697,6 +1687,7 @@ class Play:
                 resolved = "rusher_columns" if collist == "rusher_cols" else collist
                 cols.extend(getattr(runtime, resolved))
             rb.stats["rushing_attempts"] += 1
+
             rush = runtime.with_goal_line_inputs("rush", build_frame_from_values(rush_columns, cols), 100 - self.yardline)
             if "run_location" in runtime.model_dict:
                 # Run-location stage: draw the lane, then rush yards read it (and that side's run ratings).
@@ -1823,6 +1814,33 @@ class Play:
         sack, scramble, throw = probabilities("dropback", sack_values)
         complete, incomplete, interception = probabilities("throw", comp_values)
         return [sack, throw * complete, throw * interception, scramble, throw * incomplete]
+
+    @staticmethod
+    def _slot_rusher(runtime: "SimulationRuntime", offense: Team, gc: List[object], pregame_c: List[object], base_row) -> Player:
+        """The ball carrier from the slot rusher model (one logit per slot)."""
+        rusher_row: Dict[str, object] = dict(zip(runtime.game_state_cols, gc))
+        for index, column in enumerate(runtime.running_embed_columns):
+            rusher_row[column] = float(offense.rb_embed[index]) if index < len(offense.rb_embed) else 0.0
+        filled_positions = []
+        for player in offense.players:
+            for feature in runtime.rusher_columns:
+                rusher_row[f"{feature}_{player.position}"] = player.value(feature)
+            filled_positions.append(player.position)
+        for position in [slot for slot in SKILL_SLOT_ORDER if slot not in filled_positions]:
+            for feature in runtime.rusher_columns:
+                rusher_row[f"{feature}_{position}"] = np.nan
+        for column, value in zip(runtime.pregame_context_columns, pregame_c):
+            rusher_row[column] = value
+        rusher_logits = runtime.forward_model_logits("rusher", PlayRow(rusher_row), base_row, latent_draw=offense.rusher_latent)
+        rusher = F.softmax(rusher_logits, dim=1).detach().numpy()
+        rb = None
+        while rb is None:
+            target_slot = np.random.choice(SKILL_SLOT_ORDER, p=rusher[0, :])
+            for player in offense.players:
+                if player.position == target_slot:
+                    rb = player
+                    break
+        return rb
 
     def _apply_return_yards(self, game_context: List[object], defense: Team) -> None:
         runtime = self.game.runtime
@@ -2189,7 +2207,28 @@ class Game:
             self.distance = 10
             self._normalize_down_distance()
             self.start_drive("kickoff")
+            self.kickoff_runoff(self.yardline)
             return
+
+    def kickoff_runoff(self, start: float) -> None:
+        """The clock runs during a kickoff return (clock_fixes.json kickoff_elapsed, by the receiving team's start;
+        a touchback takes almost none). A return through 2:00 stops at the two-minute warning when the sim keeps
+        timeouts, and one past the end of the quarter ends it."""
+        fixes = clock_fixes()
+        cells = None if fixes is None else fixes.get("kickoff_elapsed")
+        if not cells or self.quarter >= 5:
+            return
+        cell = next((cell for cell in cells if start <= cell["upper"]), cells[-1])
+        share = np.asarray(cell["share"], dtype=float)
+        seconds = float(np.random.choice(cell["seconds"], p=share / share.sum()))
+        clock_before = self.clock
+        self.clock -= seconds
+        self.diagnostics["kickoff_seconds"] = self.diagnostics.get("kickoff_seconds", 0.0) + seconds
+        if getattr(self, "timeouts_left", None) is not None and self.quarter in (2, 4) and clock_before > 120 > self.clock:
+            self.clock = 120
+            self.diagnostics["two_minute_warnings"] = self.diagnostics.get("two_minute_warnings", 0) + 1
+        if self.clock <= 0:
+            self.advance_quarter()
 
     def onside_kick(self, kicking: Team, receiving: Team, settings: Dict[str, Any]) -> None:
         """An onside kick: the kicking team keeps the ball near midfield if it recovers, else the receiving team
@@ -2385,7 +2424,8 @@ class Game:
         fixes = clock_fixes()
         elapsed = fixes["kneel_elapsed"]
         seconds = float(np.random.choice(elapsed["seconds"], p=np.asarray(elapsed["share"]) / np.sum(elapsed["share"])))
-        qb = next((player for player in self.possession.players if player.position == "QB1"), None)
+        qb = (full_roster.current_qb(self.possession) if full_roster.enabled()
+              else next((player for player in self.possession.players if player.position == "QB1"), None))
         yards = float(fixes.get("kneel_yards", -1))
         if qb is not None:
             qb.stats["rushing_attempts"] += 1
@@ -2582,6 +2622,9 @@ class Game:
                 quarter, clock = self.quarter, self.clock
                 play = Play(self.down, self.distance, self.yardline, game=self)
                 play.simulate(self.possession, self.defense)
+                roster = full_roster.settings()
+                if roster is not None and play.type in OFFENSIVE_SNAPS:
+                    roster.draw_exits(self.possession, self.quarter, self.possession.score - self.defense.score)
                 self.plays.append(play)
                 self.play_number += 1
                 self.tick_clock(play.type)

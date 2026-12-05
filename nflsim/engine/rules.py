@@ -44,6 +44,12 @@ def model_play_calls() -> bool:
     return os.environ.get(MODEL_PLAY_CALLS_ENV) == "1"
 
 
+def model_fourth_down_calls() -> bool:
+    """With NFLSIM_MODEL_PLAY_CALLS=4th the play model's 4th-down calls stand (go, punt or field goal; only impossible
+    field goals are redrawn), while early-down kicks and punts are still turned into passes and runs."""
+    return os.environ.get(MODEL_PLAY_CALLS_ENV) == "4th"
+
+
 def impossible_play_call(play_type: str, down: int, yardline: float) -> bool:
     """Calls the simulator refuses even when it otherwise follows the play model."""
     if play_type == "kick":

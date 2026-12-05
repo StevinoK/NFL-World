@@ -1431,6 +1431,9 @@ class GameBacktester:
                     column: float(player.attributes.iloc[0].get(column, 0.0))
                     for column in player_feature_cols
                 }
+                depth = player.attributes.iloc[0].get("depth_team", np.nan)
+                if pd.notna(depth):
+                    values["depth_team"] = float(depth)  # read by the full-roster pick models
                 snapshots.append(
                     {
                         "name": player.name,
@@ -1627,7 +1630,8 @@ class GameBacktester:
         global_means = latest_pool[self.runtime.required_player_feature_columns].mean(numeric_only=True)
 
         players: List[Player] = []
-        for slot in SKILL_SLOT_ORDER:
+        extras = [slot for slot in slot_map if slot not in SKILL_SLOT_ORDER]  # full rosters: QB2, WR5, ...
+        for slot in [*SKILL_SLOT_ORDER, *extras]:
             slot_entry = slot_map.get(slot)
             if slot_entry is None:
                 raise SkipGameError(f"missing slot {slot} for {team} week {week}")
@@ -1654,6 +1658,8 @@ class GameBacktester:
             if is_empty_slot(slot_entry["player_id"]):
                 for column in set(USAGE_COLUMNS) & set(self.runtime.required_player_feature_columns):
                     player_row.loc[player_row.index[0], column] = 0.0
+            if slot_entry.get("depth_team") is not None:
+                player_row.loc[player_row.index[0], "depth_team"] = float(slot_entry["depth_team"])
             players.append(
                 Player(
                     name=str(player_row.iloc[0]["player_name"]),

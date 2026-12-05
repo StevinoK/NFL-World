@@ -22,6 +22,7 @@ from nflsim.remote.worker import simulate_chunk
 from nflsim.paths import APP_NAME, ROOT, VOLUME_NAME, assert_protected, check_remote_names, digest, inside, output_dir, protected_hashes, write_json
 from nflsim.features.player_value import PV_COLUMNS
 from nflsim.features.slots import SLOT_LIMITS, depth_ranks, rank_slots
+from nflsim.engine.simulation_runtime import SKILL_SLOT_ORDER
 from nflsim.names import row_display_name
 from nflsim.sim.runtime import RidgeRuntime
 from nflsim.storage import ChunkStore, json_value, task_hash
@@ -142,14 +143,19 @@ def make_collector(args, output):
             current = self.player_stats[self.player_stats.game_id.isin(game_ids)]
             roster = roster.drop(columns=["medium", "rush_rate", "depth_team"], errors="ignore").merge(current[["player_id", "medium", "rush_rate"]], on="player_id", how="left", validate="many_to_one")
             roster["depth_team"] = roster.player_id.astype(str).map(depth_ranks(self.depth_charts, team, gameday))
-            slotted = rank_slots(roster.assign(game_id="pregame")).set_index("slot")
+            from nflsim.engine import full_roster
+            limits = full_roster.FULL_LIMITS if full_roster.enabled() else SLOT_LIMITS
+            slotted = rank_slots(roster.assign(game_id="pregame"), limits=limits).set_index("slot")
             slots = {}
-            for position, limit in SLOT_LIMITS.items():
+            for position, limit in limits.items():
                 for rank in range(1, limit+1):
                     slot = f"{position}{rank}"
                     if slot in slotted.index:
                         row = slotted.loc[slot]
-                        slots[slot] = {"player_id": str(row.player_id), "player_name": row_display_name(row), "position": position}
+                        slots[slot] = {"player_id": str(row.player_id), "player_name": row_display_name(row), "position": position,
+                                       "depth_team": float(row.depth_team) if pd.notna(row.depth_team) else None}
+                    elif rank > SLOT_LIMITS[position]:
+                        continue  # extra players exist only when the roster has them
                     else:
                         slots[slot] = {"player_id": f"placeholder_{team}_{position}_{week}_{rank}", "player_name": f"{team} {position} Placeholder {rank}", "position": position}
             return slots
@@ -185,7 +191,8 @@ def make_collector(args, output):
             players = {package["home_team"]: package["home_players"], package["away_team"]: package["away_players"]}
             values, old = {}, {}
             for team, team_players in players.items():
-                assignments = {player.position: {"player_id": str(player.player_id)} for player in team_players}
+                assignments = {player.position: {"player_id": str(player.player_id)} for player in team_players
+                               if player.position in SKILL_SLOT_ORDER}  # lineup value is defined on the 11 slots
                 dl = dl_assignments(self.dl_rosters, self.dl_depth, team, week, kickoff, tables, roster_for_team_week)
                 values[team], _ = lineup_values(tables, assignments, dl, self.season, week, kickoff)
                 old[team] = tables.bundle_values(str(game_row.game_id), team)

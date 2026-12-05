@@ -16,13 +16,16 @@ WORKER_FILES = (
     "__init__.py", "paths.py", "bundle.py", "configuration.py", "schedules.py", "semantics.py",
     "engine/__init__.py", "engine/artifact_check.py", "engine/batching.py", "engine/cascade_trainer.py", "engine/defaults.py",
     "engine/fast_inputs.py", "engine/game_effects.py", "engine/injected_inputs.py", "engine/rules.py",
-    "engine/fantasy.py", "engine/model_architecture.py", "engine/ngmm_model.py", "engine/simulation_runtime.py",
+    "engine/fantasy.py", "engine/full_roster.py", "engine/model_architecture.py", "engine/ngmm_model.py", "engine/simulation_runtime.py",
     "features/__init__.py", "features/bayesian_history.py", "features/builder.py", "features/goal_line.py",
     "features/player_value.py", "features/pregame_tables.py", "features/weather.py",
     "remote/__init__.py", "remote/modal_app.py", "remote/modal_compat.py", "remote/worker.py",
     "ridge/__init__.py", "ridge/metrics.py", "sim/__init__.py", "sim/runtime.py", "sim/strength_draws.py",
     # Settings the engine reads with no fallback: timeouts (bundles that take them as inputs), overtime and kneels.
     "config/timeouts.json", "config/clock_fixes.json",
+    # Full rosters (engine/full_roster.py, on by default): pick networks and exit rates.
+    "config/full_roster/target_pick.json", "config/full_roster/target_pick_model.pt",
+    "config/full_roster/rusher_pick.json", "config/full_roster/rusher_pick_model.pt", "config/full_roster/exits.json",
 )
 for name in WORKER_FILES:
     image = image.add_local_file(str(ROOT / name), f"/root/nflsim/{name}")

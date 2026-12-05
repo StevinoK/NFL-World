@@ -105,6 +105,19 @@ def _roster_player_name(row) -> str:
     return row_display_name(row)
 
 
+def _rank_rows(roster_week: pd.DataFrame, depth: pd.DataFrame, team: str, kickoff: pd.Timestamp,
+               player_stats: pd.DataFrame) -> pd.DataFrame:
+    """The week's roster with the latest pregame ranking stats and depth-chart ranks, ready for rank_slots."""
+    rows = roster_week.assign(player_id=roster_week.player_id.astype(str), game_id="pregame", team=str(team))
+    stats = player_stats.assign(player_id=player_stats.player_id.astype(str), game_date=pd.to_datetime(player_stats.game_date, errors="coerce"))
+    stats = stats[stats.game_date.le(pd.Timestamp(kickoff)) & stats.player_id.isin(rows.player_id)]
+    latest = stats.sort_values(["game_date", "game_id"]).drop_duplicates("player_id", keep="last")
+    stat_columns = sorted(set(RANK_STAT.values()) & set(latest))
+    rows = rows.drop(columns=[*stat_columns, "depth_team"], errors="ignore").merge(latest[["player_id", *stat_columns]], on="player_id", how="left")
+    rows["depth_team"] = rows.player_id.map(depth_ranks(depth, team, kickoff))
+    return rows
+
+
 def slot_assignments(
     roster: pd.DataFrame,
     depth: pd.DataFrame,
@@ -119,14 +132,7 @@ def slot_assignments(
     if roster_week.empty:
         raise ValueError(f"No roster records for {team} in or before week {week}")
     if use_model_rank:
-        rows = roster_week.assign(player_id=roster_week.player_id.astype(str), game_id="pregame", team=str(team))
-        stats = player_stats.assign(player_id=player_stats.player_id.astype(str), game_date=pd.to_datetime(player_stats.game_date, errors="coerce"))
-        stats = stats[stats.game_date.le(pd.Timestamp(kickoff)) & stats.player_id.isin(rows.player_id)]
-        latest = stats.sort_values(["game_date", "game_id"]).drop_duplicates("player_id", keep="last")
-        stat_columns = sorted(set(RANK_STAT.values()) & set(latest))
-        rows = rows.drop(columns=[*stat_columns, "depth_team"], errors="ignore").merge(latest[["player_id", *stat_columns]], on="player_id", how="left")
-        rows["depth_team"] = rows.player_id.map(depth_ranks(depth, team, kickoff))
-        slotted = rank_slots(rows)
+        slotted = rank_slots(_rank_rows(roster_week, depth, team, kickoff, player_stats))
         candidates = {position: slotted[slotted.position.eq(position)].player_id.tolist() for position in SLOT_LIMITS}
     else:
         ranks = depth_ranks(depth, team, kickoff)
@@ -199,6 +205,39 @@ def make_players_from_assignments(runtime: RidgeRuntime, player_stats: pd.DataFr
                 raise ValueError(f"Nonfinite player override for {player.player_id}/{column}")
             player.attributes.loc[player.attributes.index[0], column] = numeric
     return players
+
+
+def add_full_roster(players: list[Player], runtime: RidgeRuntime, player_stats: pd.DataFrame, roster: pd.DataFrame,
+                    depth: pd.DataFrame, team: str, week: int, kickoff: pd.Timestamp,
+                    assignments: dict[str, dict[str, str]]) -> list[Player]:
+    """Full rosters (nflsim.engine.full_roster): depth-chart ranks on every player, then the team's other active
+    QBs, RBs, WRs and TEs after the 11 slots (QB2, WR5, RB4, ...), ranked as rank_slots ranks them.
+
+    Players already in a slot are skipped, so a lineup edited by hand keeps everyone else as an extra. Players moved
+    off the roster (season experiments) are not in roster_for_team_week and never appear."""
+    from nflsim.engine import full_roster
+
+    if not full_roster.enabled():
+        return players
+    ranks = depth_ranks(depth, team, kickoff)
+    for player in players:
+        rank = ranks.get(str(player.player_id))
+        player.attributes.loc[player.attributes.index[0], "depth_team"] = float(rank) if rank is not None else np.nan
+    roster_week = roster_for_team_week(roster, team, week)
+    if roster_week.empty:
+        return players
+    taken = {str(item["player_id"]) for item in assignments.values()}
+    ranked = rank_slots(_rank_rows(roster_week, depth, team, kickoff, player_stats), limits={p: 99 for p in SLOT_LIMITS})
+    extras = []
+    for position, limit in full_roster.FULL_LIMITS.items():
+        rows = ranked[ranked.position.eq(position) & ~ranked.player_id.isin(taken)]
+        for index, row in enumerate(rows.head(limit - SLOT_LIMITS[position]).itertuples()):
+            name = _roster_player_name(row)
+            attributes = pregame_player_snapshot(runtime, player_stats, str(row.player_id), kickoff, position)
+            attributes["player_name"] = name
+            attributes["depth_team"] = float(row.depth_team) if pd.notna(row.depth_team) else np.nan
+            extras.append(Player(name, f"{position}{SLOT_LIMITS[position] + index + 1}", str(row.player_id), attributes))
+    return [*players, *extras]
 
 
 def actual_roof(game_row: pd.Series) -> str:
@@ -277,6 +316,7 @@ def build_real_game(runtime, player_stats, team_stats, roster, depth, schedule, 
             dl = dl_assignments(roster, depth, team, week, kickoff, tables, roster_for_team_week)
         players[team] = make_players_from_assignments(runtime, player_stats, assignments, kickoff,
                                                       (player_overrides or {}).get(team, {}))
+        players[team] = add_full_roster(players[team], runtime, player_stats, roster, depth, team, week, kickoff, assignments)
         if tables is not None:
             new_values[team], components[team] = lineup_values(tables, assignments, dl, season, week, kickoff)
             new_values[team].update((pv_overrides or {}).get(team, {}))

@@ -48,3 +48,54 @@ def test_overtime_ends_when_second_team_goes_ahead_or_first_is_scored_on():
     assert game.overtime_over()
     game, first, second = overtime(3, 3, (True, True))
     assert not game.overtime_over()
+
+
+KICKOFFS = {"kickoff_elapsed": [{"upper": 34, "seconds": [6], "share": [1.0]},
+                                {"upper": 35, "seconds": [0], "share": [1.0]},
+                                {"upper": 100, "seconds": [8], "share": [1.0]}]}
+
+
+def kickoff_game(quarter, clock, timeouts=True):
+    game = Game.__new__(Game)
+    game.quarter, game.clock, game.diagnostics = quarter, clock, {}
+    game.timeouts_left = {1: 3, 2: 3} if timeouts else None
+    game.advanced = 0
+    game.advance_quarter = lambda: setattr(game, "advanced", game.advanced + 1)
+    return game
+
+
+def test_kickoff_runoff_by_start(monkeypatch):
+    from nflsim.engine import simulation_runtime
+    monkeypatch.setattr(simulation_runtime, "clock_fixes", lambda: KICKOFFS)
+    game = kickoff_game(1, 600)
+    game.kickoff_runoff(25)
+    assert game.clock == 594 and game.diagnostics["kickoff_seconds"] == 6
+    game.kickoff_runoff(35)                                  # touchback
+    assert game.clock == 594
+    game.kickoff_runoff(45)
+    assert game.clock == 586
+
+
+def test_kickoff_runoff_stops_at_two_minute_warning_and_ends_quarter(monkeypatch):
+    from nflsim.engine import simulation_runtime
+    monkeypatch.setattr(simulation_runtime, "clock_fixes", lambda: KICKOFFS)
+    game = kickoff_game(4, 124)
+    game.kickoff_runoff(25)
+    assert game.clock == 120 and game.diagnostics["two_minute_warnings"] == 1
+    game = kickoff_game(4, 124, timeouts=False)
+    game.kickoff_runoff(25)
+    assert game.clock == 118
+    game = kickoff_game(1, 4)
+    game.kickoff_runoff(25)
+    assert game.advanced == 1
+    game = kickoff_game(5, 300)                              # overtime: untouched
+    game.kickoff_runoff(25)
+    assert game.clock == 300
+
+
+def test_no_kickoff_runoff_without_settings(monkeypatch):
+    from nflsim.engine import simulation_runtime
+    monkeypatch.setattr(simulation_runtime, "clock_fixes", lambda: {})
+    game = kickoff_game(1, 600)
+    game.kickoff_runoff(25)
+    assert game.clock == 600
