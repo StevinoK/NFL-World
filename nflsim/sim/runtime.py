@@ -11,7 +11,8 @@ from nflsim.engine.fast_inputs import CompiledProcessor
 from nflsim.engine.model_architecture import HierarchicalLatentGameModel
 from nflsim.engine.ngmm_model import NGMMModel
 from nflsim.engine.simulation_runtime import CascadeModelWrapper, Game, PlayRow, SimulationRuntime
-from nflsim.features.player_value import PV_DEFENSE_COLUMNS
+from nflsim.features.builder import OPPONENT_ALIASES
+from nflsim.features.player_value import PV_DEFENSE_COLUMNS, QB_SWAP_PREFIX
 from nflsim.semantics import (
     ISOLATED_MU_CONTEXT_V2, ISOLATED_MU_CONTEXT_V3, ISOLATED_SEMANTICS, LEGACY_SEMANTICS, context_available_column,
     covered_player_metrics, opponent_defense_source,
@@ -25,6 +26,20 @@ def opponent_context_map(context_map: dict, semantics: str) -> dict[str, str]:
         return {}
     columns = {column for values in context_map.values() for column in values}
     return {column: opponent_defense_source(column) for column in sorted(columns) if opponent_defense_source(column)}
+
+
+_BINARY_OUTPUTS = None
+
+
+def _shift(value, delta: float, metric: str) -> float:
+    """nflsim.features.lineup_value._shift: additive, clipped to [0, 1] for binary ridge outputs."""
+    global _BINARY_OUTPUTS
+    if _BINARY_OUTPUTS is None:
+        from nflsim.ridge.metrics import TARGETS
+        _BINARY_OUTPUTS = {output for target in TARGETS if target.kind == "binary"
+                           for output in (target.player_output, target.defense_output) if output}
+    shifted = float(value) + float(delta)
+    return float(np.clip(shifted, 0.0, 1.0)) if metric in _BINARY_OUTPUTS else shifted
 
 
 def with_opponent_context(mapping: dict[str, str], attributes, opponent_attributes):
@@ -238,11 +253,20 @@ class RidgeRuntime(SimulationRuntime):
 
 class RidgeGame(Game):
     def __init__(self, team1, team2, dome, runtime):
+        # Each team's own rows before opponent contexts and the dry-game rain zero; a QB change edits these.
+        self._raw_attributes = {id(team1): team1.attributes, id(team2): team2.attributes}
+        self._qb_baseline = {}
+        self._set_context(team1, team2, runtime)
+        super().__init__(team1, team2, dome, runtime)
+
+    def _set_context(self, team1, team2, runtime):
+        first, second = self._raw_attributes[id(team1)], self._raw_attributes[id(team2)]
         mapping = getattr(runtime, "opponent_context", {})
         if mapping:
-            first, second = team1.attributes, team2.attributes
             team1.attributes = with_opponent_context(mapping, first, second)
             team2.attributes = with_opponent_context(mapping, second, first)
+        else:
+            team1.attributes, team2.attributes = first, second
         effects = getattr(runtime, "game_effects", None)
         if effects is not None and effects.has_rain:
             # Rain reaches plays through the shared rain term (nflsim.models.rain_term); the networks predict a dry game.
@@ -251,7 +275,46 @@ class RidgeGame(Game):
                 team.attributes = team.attributes.copy()
                 team.attributes["weather_precipitation"] = 0.0
         runtime.team_context = {team.home: team.attributes.to_dict() for team in (team1, team2)}
-        super().__init__(team1, team2, dome, runtime)
+
+    def swap_quarterback(self, team, quarterback) -> None:
+        """Full rosters: the team's lineup values follow the quarterback now in the game.
+
+        The backup's ``qbswap|`` columns (nflsim.features.lineup_value.attach_backup_quarterbacks) replace the team's
+        offensive PV and, for legacy bundles, add his beta-weighted shifts to the team row and its players, all
+        measured from the pregame lineup; a return to QB1 (no such columns) restores the pregame rows."""
+        opponent = self.team2 if team is self.team1 else self.team1
+        baseline = self._qb_baseline.setdefault(id(team), (self._raw_attributes[id(team)], self._raw_attributes[id(opponent)],
+                                                           {id(player): player.attributes for player in team.players}))
+        raw, opponent_raw, players = baseline[0].copy(), baseline[1].copy(), baseline[2]
+        player_shifts = {}
+        for column in (c for c in quarterback.attributes.columns if str(c).startswith(QB_SWAP_PREFIX)):
+            _, first, second = str(column).split("|", 2)
+            value = float(quarterback.attributes[column].iloc[0])
+            if not np.isfinite(value):
+                continue
+            if first == "pv":
+                raw[second] = value
+                continue
+            if first in raw.index and np.isfinite(float(raw[first])):
+                raw[first] = _shift(raw[first], value, first)
+            if second == "subject":
+                player_shifts[first] = player_shifts.get(first, 0.0) + value
+        for alias, source in OPPONENT_ALIASES.items():
+            if alias in opponent_raw.index and source in raw.index:
+                opponent_raw[alias] = raw[source]
+        self._raw_attributes[id(team)], self._raw_attributes[id(opponent)] = raw, opponent_raw
+        for player in team.players:
+            original = players.get(id(player))
+            if original is None:
+                continue
+            attributes = original.copy() if player_shifts else original
+            for metric, delta in player_shifts.items():
+                if metric in attributes.columns and np.isfinite(float(attributes[metric].iloc[0])):
+                    attributes.loc[attributes.index[0], metric] = _shift(attributes[metric].iloc[0], delta, metric)
+            player.attributes = attributes
+            player.__dict__.pop("_values", None)
+        team.__dict__.pop("_pick_cache", None)
+        self._set_context(self.team1, self.team2, self.runtime)
 
     def _resample_prior_embeddings(self):
         runtime = self.runtime

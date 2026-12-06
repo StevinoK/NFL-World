@@ -72,3 +72,61 @@ def test_slot_parts_on_by_default_and_off_switch(monkeypatch):
     assert full_roster.enabled() and full_roster.settings() is not None  # the shipped nflsim/config/full_roster
     monkeypatch.setenv(full_roster.FULL_ROSTER_ENV, "off")
     assert full_roster.settings() is None and not full_roster.enabled()
+
+
+def test_game_effects_are_drawn_once_per_player_per_game(tmp_path):
+    settings = write_folder(tmp_path)
+    spec = json.loads((tmp_path / "target_pick.json").read_text())
+    settings.networks["target"].spec["game_effect_sd"] = 0.5
+    team = roster()
+    np.random.seed(1)
+    before = np.random.get_state()
+    team._pick_effects = {}
+    settings.pick(team, "target", [8, 1, 10, 50, 0, 1800])
+    first = dict(team._pick_effects)
+    assert len(first) == 9 and all(key[0] == "target" for key in first) and np.std(list(first.values())) > 0
+    settings.pick(team, "target", [8, 1, 10, 50, 0, 1800])
+    assert team._pick_effects == first and "game_effect_sd" not in spec
+    # The effects leave the game's stream alone: the same picks come out with effects of zero size.
+    def next_draw(sd):
+        np.random.set_state(before)
+        team._pick_effects = {}
+        settings.networks["target"].spec["game_effect_sd"] = sd
+        for _ in range(3):
+            settings.pick(team, "target", [8, 1, 10, 50, 0, 1800])
+        return np.random.random()
+    assert next_draw(0.5) == next_draw(0.0)
+    assert team._pick_effects == {}  # no effects drawn at size zero
+
+
+class _Side:
+    def __init__(self, home, attributes, players):
+        self.home, self.attributes, self.players = home, attributes, players
+
+
+class _Stub:
+    pass
+
+
+def test_swap_quarterback_applies_backup_values_and_restores_the_starter():
+    from nflsim.sim.runtime import RidgeGame
+    qb1 = player("QB1")
+    qb2 = player("QB2", "b2")
+    qb2.attributes["qbswap|pv|pv_off_qb"] = -1.5
+    qb2.attributes["qbswap|epa_rate|subject"] = -0.1
+    wr = player("WR1")
+    wr.attributes["epa_rate"] = 0.2
+    home = _Side("home", pd.Series({"pv_off_qb": 2.0, "epa_rate": 0.1, "opp_pass_epa_rate": 0.0}), [qb1, qb2, wr])
+    away = _Side("away", pd.Series({"pv_off_qb": 0.5, "epa_rate": 0.0, "opp_pass_epa_rate": 0.1}), [player("QB1", "a1")])
+    game, runtime = _Stub(), _Stub()
+    runtime.opponent_context, runtime.game_effects = {}, None
+    game.team1, game.team2, game.runtime = away, home, runtime
+    game._raw_attributes, game._qb_baseline = {id(away): away.attributes, id(home): home.attributes}, {}
+    game._set_context = lambda first, second, rt: RidgeGame._set_context(game, first, second, rt)
+    RidgeGame.swap_quarterback(game, home, qb2)
+    assert home.attributes["pv_off_qb"] == -1.5 and home.attributes["epa_rate"] == pytest.approx(0.0)
+    assert wr.attributes["epa_rate"].iloc[0] == pytest.approx(0.1) and away.attributes["opp_pass_epa_rate"] == pytest.approx(0.0)
+    assert runtime.team_context["home"]["pv_off_qb"] == -1.5
+    RidgeGame.swap_quarterback(game, home, qb1)  # back to the starter: pregame rows
+    assert home.attributes["pv_off_qb"] == 2.0 and wr.attributes["epa_rate"].iloc[0] == pytest.approx(0.2)
+    assert away.attributes["opp_pass_epa_rate"] == pytest.approx(0.1)

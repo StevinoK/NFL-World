@@ -21,7 +21,9 @@ from nflsim.features.game_inputs import (
     add_full_roster, make_players_from_assignments, pregame_team_snapshot, rest_before, roster_for_team_week, slot_assignments,
 )
 from nflsim.features.builder import canonicalize_teams
-from nflsim.features.lineup_value import OPPONENT_ALIASES, apply_lineup_value, dl_assignments, lineup_values, player_value_tables
+from nflsim.features.lineup_value import (
+    OPPONENT_ALIASES, apply_lineup_value, attach_backup_quarterbacks, dl_assignments, lineup_values, player_value_tables,
+)
 from nflsim.paths import ROOT, output_dir, write_json
 from nflsim.sim.runtime import RidgeRuntime
 from nflsim.features.forecast_archive import pregame_weather
@@ -86,6 +88,7 @@ def prepare_league_team(runtime: RidgeRuntime, player_stats: pd.DataFrame, team_
             dl = dl_assignments(roster, depth, team, int(week), kickoff, tables, roster_for_team_week)
         values, _ = lineup_values(tables, slots, dl, season, int(week), kickoff)
         values.update(pv_override or {})
+        attach_backup_quarterbacks(tables, players, slots, dl, season, int(week), kickoff, values, team)
         frame = apply_lineup_value(tables, pd.DataFrame([row], index=[team]), {team: players}, {team: values}, season, int(week),
                                    update_aliases=False)
         row = frame.loc[team]

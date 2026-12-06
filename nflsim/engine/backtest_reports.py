@@ -1434,6 +1434,9 @@ class GameBacktester:
                 depth = player.attributes.iloc[0].get("depth_team", np.nan)
                 if pd.notna(depth):
                     values["depth_team"] = float(depth)  # read by the full-roster pick models
+                for column in player.attributes.columns:
+                    if str(column).startswith("qbswap|"):  # a backup QB's lineup values (RidgeGame.swap_quarterback)
+                        values[column] = float(player.attributes.iloc[0][column])
                 snapshots.append(
                     {
                         "name": player.name,

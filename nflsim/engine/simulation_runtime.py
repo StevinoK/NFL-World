@@ -2624,7 +2624,11 @@ class Game:
                 play.simulate(self.possession, self.defense)
                 roster = full_roster.settings()
                 if roster is not None and play.type in OFFENSIVE_SNAPS:
+                    quarterback = full_roster.current_qb(self.possession)
                     roster.draw_exits(self.possession, self.quarter, self.possession.score - self.defense.score)
+                    replacement = full_roster.current_qb(self.possession)
+                    if replacement is not quarterback and hasattr(self, "swap_quarterback") and full_roster.qb_swap_enabled():
+                        self.swap_quarterback(self.possession, replacement)  # lineup values follow the new QB
                 self.plays.append(play)
                 self.play_number += 1
                 self.tick_clock(play.type)

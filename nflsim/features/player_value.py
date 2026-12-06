@@ -23,6 +23,8 @@ GROUP_COLUMN = {"QB": "pv_off_qb", "WR": "pv_off_wr", "RB": "pv_off_rb", "TE": "
 PV_OFFENSE_COLUMNS = ["pv_off_qb", "pv_off_wr", "pv_off_rb", "pv_off_te"]
 PV_DEFENSE_COLUMNS = ["pv_def_dl"]
 PV_COLUMNS = PV_OFFENSE_COLUMNS + PV_DEFENSE_COLUMNS
+# Full rosters: backup-QB player columns holding his lineup's PV and shifts (nflsim.features.lineup_value).
+QB_SWAP_PREFIX = "qbswap|"
 # Team-health groups (offensive line, linebackers, secondary). Not in trained bundles; opt in with
 # ``groups=EXTENDED_GROUP_LIMITS`` for ridge experiments.
 HEALTH_GROUP_LIMITS = {"OL": 5, "LB": 3, "DB": 4}

@@ -296,7 +296,8 @@ def build_real_game(runtime, player_stats, team_stats, roster, depth, schedule, 
                     use_model_rank=True, assignments_by_team=None, player_overrides=None, dl_by_team=None,
                     pv_overrides=None, return_player_value=False):
     from nflsim.sim.execution import prepared_game
-    from nflsim.features.lineup_value import apply_lineup_value, dl_assignments, lineup_values, player_value_tables
+    from nflsim.features.lineup_value import (apply_lineup_value, attach_backup_quarterbacks, dl_assignments, lineup_values,
+                                              player_value_tables)
 
     row = game_row if isinstance(game_row, pd.Series) else pd.Series(game_row._asdict())
     kickoff = pd.Timestamp(row.gameday)
@@ -320,6 +321,7 @@ def build_real_game(runtime, player_stats, team_stats, roster, depth, schedule, 
         if tables is not None:
             new_values[team], components[team] = lineup_values(tables, assignments, dl, season, week, kickoff)
             new_values[team].update((pv_overrides or {}).get(team, {}))
+            attach_backup_quarterbacks(tables, players[team], assignments, dl, season, week, kickoff, new_values[team], team)
     old_values = {}
     if tables is not None:
         old_values = {team: tables.bundle_values(str(row.game_id), team) for team in (home, away)}

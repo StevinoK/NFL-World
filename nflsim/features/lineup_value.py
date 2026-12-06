@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from nflsim.features.player_value import (
-    GROUP_LIMITS, PV_COLUMNS, PV_DEFENSE_COLUMNS, PV_OFFENSE_COLUMNS, ROSTER_GROUP,
+    GROUP_LIMITS, PV_COLUMNS, PV_DEFENSE_COLUMNS, PV_OFFENSE_COLUMNS, QB_SWAP_PREFIX, ROSTER_GROUP,
     depth_dl_order, lineup_player_value, lineup_requests,
 )
 from nflsim.names import row_display_name
@@ -99,6 +99,29 @@ def _metric_deltas(betas: pd.DataFrame, old: Mapping[str, float], new: Mapping[s
 def _shift(value, delta: float, metric: str) -> float:
     shifted = float(value) + delta
     return float(np.clip(shifted, 0.0, 1.0)) if metric in BINARY_OUTPUTS else shifted
+
+
+def attach_backup_quarterbacks(tables: PlayerValueTables, players: list, assignments: Mapping[str, Mapping[str, str]],
+                               dl, season: int, week: int, kickoff, starter_values: Mapping[str, float], team: str) -> None:
+    """Full rosters: what changes when each backup QB (QB2, QB3) takes over, stored on his player row.
+
+    ``qbswap|pv|<column>`` holds the lineup's offensive PV with him at QB1; legacy (non-isolated) bundles also get
+    ``qbswap|<metric>|<side>`` = the beta-weighted shift from the starter's lineup to his. The simulator applies these
+    when he enters (nflsim.sim.runtime.RidgeGame.swap_quarterback)."""
+    isolated = bool(getattr(tables, "isolated_mu", False))
+    betas = tables.betas(season, week) if not isolated else None
+    for player in players:
+        if not str(player.position).startswith("QB") or str(player.position) == "QB1":
+            continue
+        swapped = {**assignments, "QB1": {"player_id": str(player.player_id)}}
+        values, _ = lineup_values(tables, swapped, dl, season, week, kickoff)
+        columns = {f"{QB_SWAP_PREFIX}pv|{column}": float(value) for column, value in values.items()
+                   if column in PV_OFFENSE_COLUMNS and np.isfinite(value)}
+        if betas is not None:
+            columns.update({f"{QB_SWAP_PREFIX}{metric}|{side}": float(delta)
+                            for (metric, side), delta in _metric_deltas(betas, starter_values, values, str(team)).items()})
+        for column, value in columns.items():
+            player.attributes[column] = value
 
 
 def apply_lineup_value(tables: PlayerValueTables, team_features: pd.DataFrame, players: Mapping[str, list],

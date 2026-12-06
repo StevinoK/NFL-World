@@ -182,7 +182,8 @@ def make_collector(args, output):
 
         def _apply_player_value(self, game_row, package):
             from nflsim.features.game_inputs import roster_for_team_week
-            from nflsim.features.lineup_value import apply_lineup_value, dl_assignments, lineup_values, player_value_tables
+            from nflsim.features.lineup_value import (apply_lineup_value, attach_backup_quarterbacks, dl_assignments,
+                                                      lineup_values, player_value_tables)
 
             tables = player_value_tables(self.runtime)
             if tables is None:
@@ -196,6 +197,7 @@ def make_collector(args, output):
                 dl = dl_assignments(self.dl_rosters, self.dl_depth, team, week, kickoff, tables, roster_for_team_week)
                 values[team], _ = lineup_values(tables, assignments, dl, self.season, week, kickoff)
                 old[team] = tables.bundle_values(str(game_row.game_id), team)
+                attach_backup_quarterbacks(tables, team_players, assignments, dl, self.season, week, kickoff, values[team], team)
             features = package["team_features"]
             for column in PV_COLUMNS:
                 if column not in features.columns:

@@ -19,6 +19,7 @@ from typing import Dict, List, Optional
 import numpy as np
 
 FULL_ROSTER_ENV = "NFLSIM_FULL_ROSTER"
+QB_SWAP_ENV = "NFLSIM_QB_SWAP"
 DEFAULT_FOLDER = Path(__file__).resolve().parents[1] / "config" / "full_roster"
 FULL_LIMITS = {"QB": 3, "WR": 7, "RB": 5, "TE": 5}
 BASE_LIMITS = {"QB": 1, "WR": 4, "RB": 3, "TE": 3}
@@ -31,6 +32,11 @@ def slot_parts(position: str) -> tuple[str, int]:
     """("WR", 5) from "WR5"; ("K", 0) for unranked labels."""
     match = re.fullmatch(r"([A-Z]+)(\d+)", str(position))
     return (match.group(1), int(match.group(2))) if match else (str(position), 0)
+
+
+def qb_swap_enabled() -> bool:
+    """A backup QB's lineup values replace the starter's when he enters (on; NFLSIM_QB_SWAP=off to keep them)."""
+    return os.environ.get(QB_SWAP_ENV, "").strip().lower() not in {"off", "0", "none", "false"}
 
 
 def enabled() -> bool:
@@ -131,6 +137,18 @@ class FullRoster:
                        {"depth", "rank", "beyond_slots", "team_size", *[f"pos_{p}" for p in POSITIONS]}]
             cache[key] = network.player_rows(players, columns)
         scores = network.scores(cache[key], context)
+        sd = float(network.spec.get("game_effect_sd", 0.0))
+        if sd > 0:
+            # One draw per player per game (candidate_pick sigma): a player's share moves with the game plan.
+            effects = team.__dict__.setdefault("_pick_effects", {})
+            if (model, players[0].player_id) not in effects:
+                # Drawn for the whole team from a side generator seeded off the game's stream without advancing it, so
+                # builds with and without effects keep the same draws for everything else (NFLSIM_PAIRED_SEEDS).
+                _, keys, position = np.random.get_state()[:3]
+                side = np.random.default_rng([int(keys[position % len(keys)]), int(position), len(model)])
+                for player in team.players:
+                    effects.setdefault((model, player.player_id), sd * side.standard_normal())
+            scores = scores + np.array([effects[(model, player.player_id)] for player in players])
         weights = np.exp(scores - scores.max())
         return players[int(np.random.choice(len(players), p=weights / weights.sum()))]
 

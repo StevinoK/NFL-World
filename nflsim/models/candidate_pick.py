@@ -12,6 +12,10 @@ Rows: one per play with a label (the candidate's index) and a padded candidate b
 
     python -m nflsim.models.candidate_pick rows --model target --seasons 2017 2025 --output <dir>
     python -m nflsim.models.candidate_pick fit --rows <dir> --model target --output <dir>
+    python -m nflsim.models.candidate_pick sigma --rows <dir> --model target --fit <dir>
+
+`sigma` fits a per-player-game random effect on the scores (a player's share moves with the game plan) on held-out
+seasons and stores its sd as `game_effect_sd`; the simulator draws one effect per player per game.
 """
 
 from __future__ import annotations
@@ -292,6 +296,74 @@ def stage_fit(args) -> None:
     print(json.dumps(report, indent=1))
 
 
+SIGMA_GRID = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.2, 1.5)
+
+
+def game_effect_loglik(base: np.ndarray, mask: np.ndarray, label: np.ndarray, groups: np.ndarray, sigmas,
+                       draws: int = 256, seed: int = 0) -> np.ndarray:
+    """Marginal log likelihood of each sigma for a per-player-game random effect on the pick scores.
+
+    Within a team-game every candidate k gets u_k ~ N(0, sigma^2), shared by all of that game's plays; the
+    likelihood integrates u out by Monte Carlo (the same normal draws for every sigma, so differences are smooth)."""
+    rng = np.random.default_rng(seed)
+    totals = np.zeros(len(sigmas))
+    order = np.argsort(groups, kind="stable")
+    bounds = np.flatnonzero(np.r_[True, groups[order][1:] != groups[order][:-1], True])
+    for start, stop in zip(bounds[:-1], bounds[1:]):
+        rows = order[start:stop]
+        b, m, y = base[rows], mask[rows], label[rows]
+        z = rng.standard_normal((draws, b.shape[1]))
+        for j, sigma in enumerate(sigmas):
+            logits = np.where(m[None], b[None] + sigma * z[:, None, :], -np.inf)   # (draws, plays, K)
+            top = logits.max(axis=2, keepdims=True)
+            logp = logits - top - np.log(np.exp(logits - top).sum(axis=2, keepdims=True))
+            per_draw = np.take_along_axis(logp, y[None, :, None], axis=2)[..., 0].sum(axis=1)
+            peak = per_draw.max()
+            totals[j] += peak + np.log(np.exp(per_draw - peak).mean())
+    return totals
+
+
+def stage_sigma(args) -> None:
+    """Fit the game-effect sd on held-out seasons (default 2024-25, after train-through 2023) and check it on 2026;
+    writes `game_effect_sd` into {model}_pick.json."""
+    import torch
+    spec_path = args.fit / f"{args.model}_pick.json"
+    spec = json.loads(spec_path.read_text())
+    scorer = CandidateScorer(len(spec["features"]), len(spec["context"]), spec["hidden"])
+    scorer.net.load_state_dict(torch.load(args.fit / f"{args.model}_pick_model.pt", weights_only=True))
+    scorer.net.eval()
+    report = {}
+    sets = {"fit": ("2017_2025", lambda meta: meta.season.between(*args.seasons))}
+    if (args.rows / f"{args.model}_2026_2026.npz").is_file():
+        sets["check_2026"] = ("2026_2026", lambda meta: meta.season.eq(2026))
+    for name, (stem, choose) in sets.items():
+        X, C, M, Y, meta = load_arrays(args.rows, args.model, stem)
+        rows = choose(meta).to_numpy() & (Y >= 0)
+        t = tensors(X[rows], C[rows], M[rows], Y[rows], spec["scaling"])
+        with torch.no_grad():
+            base = torch.cat([scorer.logits(t[0][i:i + 8192], t[1][i:i + 8192], t[2][i:i + 8192])
+                              for i in range(0, len(t[3]), 8192)]).numpy()
+        groups = (meta.game_id + "|" + meta.posteam).to_numpy()[rows]
+        loglik = game_effect_loglik(np.where(np.isfinite(base), base, 0.0), M[rows], Y[rows], groups, SIGMA_GRID)
+        gain = loglik - loglik[0]
+        report[name] = {"plays": int(rows.sum()), "team_games": int(len(set(groups))),
+                        "loglik_gain_vs_0": {str(s): round(float(g), 1) for s, g in zip(SIGMA_GRID, gain)}}
+        print(name, report[name], flush=True)
+    grid = np.array(SIGMA_GRID)
+    gains = np.array([report["fit"]["loglik_gain_vs_0"][str(s)] for s in SIGMA_GRID])
+    best = int(np.argmax(gains))
+    sd = float(grid[best])
+    if 0 < best < len(grid) - 1:
+        # Parabola through the best grid point and its neighbours, for a value between grid points.
+        a, b, _ = np.polyfit(grid[best - 1:best + 2], gains[best - 1:best + 2], 2)
+        if a < 0:
+            sd = float(np.clip(-b / (2 * a), grid[best - 1], grid[best + 1]))
+    spec["game_effect_sd"] = round(sd, 3)
+    spec.setdefault("report", {})["game_effect"] = report
+    spec_path.write_text(json.dumps(spec, indent=1))
+    print(f"{args.model}: game_effect_sd {sd:.3f}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="stage", required=True)
@@ -313,11 +385,13 @@ def main() -> None:
     fit.add_argument("--patience", type=int, default=4)
     fit.add_argument("--seed", type=int, default=0)
     fit.add_argument("--threads", type=int, default=2)
+    sigma = sub.add_parser("sigma", help="fit the per-player-game random effect sd on held-out seasons")
+    sigma.add_argument("--model", choices=["target", "rusher"], required=True)
+    sigma.add_argument("--rows", type=Path, required=True)
+    sigma.add_argument("--fit", type=Path, required=True, help="folder with {model}_pick.json/.pt (updated in place)")
+    sigma.add_argument("--seasons", type=int, nargs=2, default=(2024, 2025))
     args = parser.parse_args()
-    if args.stage == "rows":
-        stage_rows(args)
-    else:
-        stage_fit(args)
+    {"rows": stage_rows, "fit": stage_fit, "sigma": stage_sigma}[args.stage](args)
 
 
 if __name__ == "__main__":
