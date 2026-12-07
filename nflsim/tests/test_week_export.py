@@ -28,13 +28,11 @@ class ClosingNumbersTest(unittest.TestCase):
         self.assertAlmostEqual(we.implied_probability(150), 0.4)
         home = we.no_vig_home_probability(-150, 130)
         self.assertAlmostEqual(home, 0.6 / (0.6 + 100 / 230))
-        text = we.odds_text("NE", "BUF", -150, 130)
-        self.assertTrue(text.startswith(f"NE {home:.1%} · BUF {1 - home:.1%}"))
-        self.assertIn("vig removed", text)
+        self.assertEqual(we.odds_text("NE", "BUF", -150, 130), f"NE {home:.1%} · BUF {1 - home:.1%}")
 
     def test_odds_fall_back_to_spread_win_probability(self):
         text = we.odds_text("NE", "BUF", None, float("nan"), spread_home_wp=0.25)
-        self.assertEqual(text, "BUF 75.0% · NE 25.0% (from the closing spread (nflverse))")
+        self.assertEqual(text, "BUF 75.0% · NE 25.0%")
         self.assertEqual(we.odds_text("NE", "BUF"), "Not available")
 
     def test_final_lists_the_winner_first(self):
@@ -82,7 +80,8 @@ class WeekGamesTest(unittest.TestCase):
         facts = dict(facts)
         self.assertEqual(facts["Final"], "KC 17, LA 10")
         self.assertEqual(facts["Closing line"], "LA −2.5 · Total 44")
-        self.assertIn("moneylines LA −130 / KC +110", facts["Closing implied win odds"])
+        home = we.no_vig_home_probability(-130, 110)
+        self.assertEqual(facts["Implied Win Probability"], f"LA {home:.1%} · KC {1 - home:.1%}")
 
     def test_header_without_schedule_uses_play_by_play(self):
         pbp = week_pbp()
@@ -90,7 +89,7 @@ class WeekGamesTest(unittest.TestCase):
         _, _, facts = we.game_header(game, pbp[pbp["game_id"] == game["game_id"]])
         facts = dict(facts)
         self.assertEqual(facts["Closing line"], "LA −1.5 · Total 43.5")
-        self.assertEqual(facts["Closing implied win odds"], "LA 55.0% · KC 45.0% (from the closing spread (nflverse))")
+        self.assertEqual(facts["Implied Win Probability"], "LA 55.0% · KC 45.0%")
 
 
 class SplitTest(unittest.TestCase):
@@ -109,24 +108,30 @@ class DocumentTest(unittest.TestCase):
     def test_one_section_per_game_with_notes_and_separate_player_charts(self):
         from docx import Document
 
+        swings = [("1", "A", "Punt", "−4.1%", "Q1 15:00 · run"), ("2", "B", "Touchdown", "+21.0%", "Q1 9:12 · pass")]
         sections = [
             we.GameSection(f"Game {n}", "2026 Week 13", [("Final", "A 1, B 0"), ("Closing line", "A −3")], [
                 we.ChartImage(we.CHART_WP, PNG), we.ChartImage(we.CHART_QB, PNG, 3.0),
                 we.ChartImage(we.CHART_SKILL, PNG),
-            ])
+            ], swings)
             for n in (1, 2)
         ]
         data = we.build_week_document("2026 Week 13 game report", "2 games", sections)
         document = Document(io.BytesIO(data))
         headings = [(p.style.name, p.text) for p in document.paragraphs if p.style.name.startswith("Heading")]
         self.assertEqual(headings, [
-            ("Heading 1", "Game 1"), ("Heading 2", "Game flow"), ("Heading 2", "Quarterbacks"),
+            ("Heading 1", "Game 1"), ("Heading 2", "Game flow"),
+            ("Heading 2", "Biggest win-probability play of each drive"), ("Heading 2", "Quarterbacks"),
             ("Heading 2", "Running backs, receivers and tight ends"),
-            ("Heading 1", "Game 2"), ("Heading 2", "Game flow"), ("Heading 2", "Quarterbacks"),
+            ("Heading 1", "Game 2"), ("Heading 2", "Game flow"),
+            ("Heading 2", "Biggest win-probability play of each drive"), ("Heading 2", "Quarterbacks"),
             ("Heading 2", "Running backs, receivers and tight ends"),
         ])
-        # A notes box above and below the graphics of each game.
-        self.assertEqual(len(document.tables), 4)
+        # Per game: notes boxes above and below the graphics and the drive swing table between them.
+        self.assertEqual(len(document.tables), 6)
+        swing_table = document.tables[1]
+        self.assertEqual([c.text for c in swing_table.rows[0].cells], list(we.SWING_HEADERS))
+        self.assertEqual([c.text for c in swing_table.rows[2].cells], list(swings[1]))
         self.assertEqual(len(document.inline_shapes), 6)
         game_two = next(p for p in document.paragraphs if p.text == "Game 2")
         self.assertTrue(game_two.paragraph_format.page_break_before)

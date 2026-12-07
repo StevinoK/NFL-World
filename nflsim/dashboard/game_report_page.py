@@ -137,8 +137,9 @@ def render_week_export(
     """Button that writes every game played so far in a chosen week to a Word document."""
     with st.expander("Download a week's graphics (Word)", expanded=False):
         st.caption(
-            "One section per game with a title, the final score, the closing line and closing implied win odds, "
-            "and notes boxes above and below the graphics. The QB chart and the RB/WR/TE chart are separate. "
+            "One section per game with a title, the final score, the closing line, the implied win probability, "
+            "notes boxes above and below the graphics, and the biggest win-probability play of each drive. "
+            "The QB chart and the RB/WR/TE chart are separate. "
             "Player charts use the play types, box layout and minimum plays chosen above."
         )
         cols = st.columns([1, 2, 3])
@@ -153,20 +154,15 @@ def render_week_export(
         charts = cols[2].multiselect(
             "Graphics", week_export.CHARTS, default=week_export.CHARTS, key="export_charts",
         )
-        toggles = st.columns(2)
-        include_st = toggles[0].checkbox(
+        include_st = st.checkbox(
             "Include special teams in EPA", value=False, key="export_include_st",
             help="Adds kickoffs, punts, field goals and extra points to the EPA worm and drive EPA.",
-        )
-        spread = toggles[1].checkbox(
-            "Spread-adjusted win probability", value=False, key="export_vegas_wp",
-            help="Uses nflverse's win probability that also accounts for the closing point spread.",
         )
         games = week_export.week_games(pbp, int(season), season_type, week)
         st.caption(f"{len(games)} game{'s' if len(games) != 1 else ''} played: "
                    + ", ".join(f"{g.away_team} @ {g.home_team}" for g in games.itertuples()))
 
-        signature = (int(season), week_key, tuple(charts), include_st, spread, box_layout, int(min_plays),
+        signature = (int(season), week_key, tuple(charts), include_st, box_layout, int(min_plays),
                      tuple(sorted(segments["kind"].unique())), tuple(games["game_id"]))
         if st.button("Build Word document", type="primary", disabled=games.empty, key="export_build"):
             bar = st.progress(0.0, text="Drawing charts...")
@@ -179,7 +175,7 @@ def render_week_export(
                 data = week_export.build_week_report(
                     pbp, segments[segments["season"] == int(season)], games, matchup_colors,
                     schedule=load_schedule(int(season)), team_names=team_names(), charts=charts,
-                    layout=box_layout, min_plays=int(min_plays), spread_adjusted=spread,
+                    layout=box_layout, min_plays=int(min_plays),
                     include_special_teams=include_st, progress=progress,
                 )
             except week_export.ImageExportError as error:
@@ -211,18 +207,13 @@ def render_single_game(pbp: pd.DataFrame, segments: pd.DataFrame) -> Optional[pd
     home, away = plays["home_team"].iloc[0], plays["away_team"].iloc[0]
     colors = matchup_colors(home, away)
 
-    toggles = st.columns(2)
-    include_st = toggles[0].checkbox(
+    include_st = st.checkbox(
         "Include special teams in EPA", value=False, key="report_include_st",
         help="Adds kickoffs, punts, field goals and extra points to the EPA worm and drive EPA.",
     )
-    spread = toggles[1].checkbox(
-        "Spread-adjusted win probability", value=False, key="report_vegas_wp",
-        help="Uses nflverse's win probability that also accounts for the closing point spread.",
-    )
     left, right = st.columns(2)
     left.plotly_chart(
-        game_flow.build_wp_figure(plays, colors[home], colors[away], spread_adjusted=spread),
+        game_flow.build_wp_figure(plays, colors[home], colors[away]),
         use_container_width=True, theme=None,
     )
     right.plotly_chart(
@@ -236,7 +227,7 @@ def render_single_game(pbp: pd.DataFrame, segments: pd.DataFrame) -> Optional[pd
         on_select="rerun", selection_mode=("points", "box"), key=f"report_drive_chart_{game_id}",
     )
     with st.expander("Drive table", expanded=False):
-        st.dataframe(game_flow.drive_table(drives), use_container_width=True)
+        st.dataframe(game_flow.drive_table(game_flow.with_wp_swings(plays, drives)), use_container_width=True)
 
     st.subheader("Player EPA")
     selected = segments[segments["game_id"] == game_id]

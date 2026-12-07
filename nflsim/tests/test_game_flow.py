@@ -79,7 +79,7 @@ class GameFlowTest(unittest.TestCase):
     def test_figures(self) -> None:
         colors = {"HOM": "#2a78d6", "AWY": "#eb6834"}
         wp = gf.build_wp_figure(self.plays, colors["HOM"], colors["AWY"])
-        line = wp.data[-1]
+        line = next(trace for trace in wp.data if trace.name == "Win probability")
         self.assertEqual(line.y[-1], 1.0)  # home won 7-6: worm ends at 100%
         self.assertEqual(line.x[-1], 3660)
         worm = gf.build_epa_worm(self.plays, colors)
@@ -88,6 +88,33 @@ class GameFlowTest(unittest.TestCase):
         self.assertAlmostEqual(finals["HOM offense"], 2.4)
         drive_fig = gf.build_drive_figure(gf.drive_summary(self.plays), colors)
         self.assertEqual({t.name for t in drive_fig.data}, {"HOM", "AWY"})
+
+    def test_wp_figure_draws_both_win_probability_lines(self) -> None:
+        wp = gf.build_wp_figure(self.plays, "#2a78d6", "#eb6834")
+        lines = {trace.name: trace for trace in wp.data if trace.showlegend is not False}
+        self.assertEqual(set(lines), {"Win probability", "Spread-implied win probability"})
+        np.testing.assert_allclose(lines["Spread-implied win probability"].y, [0.55] * 9 + [1.0])
+        self.assertEqual(lines["Win probability"].y[-1], 1.0)
+
+    def test_biggest_wp_play_per_drive(self) -> None:
+        plays = self.plays.copy()
+        plays.loc[plays["order_sequence"] == 3, "desc"] = "(14:20) (Shotgun) 1-A.Qb pass incomplete"
+        drives = gf.with_wp_swings(plays, gf.drive_summary(plays))
+        # Drive 1 (AWY): flat at 0.5 until the HOM touchdown drive, so the punt hands HOM +10 points;
+        # seen by AWY that is a -10% swing.
+        first = drives.iloc[0]
+        self.assertAlmostEqual(first["swing"], -0.1)
+        self.assertEqual(first["swing_desc"], "AWY punts 45 yards")
+        # Drive 2 (HOM): 0.6 -> 0.7 on the nullified play and 0.72 -> 0.4 on the extra point.
+        second = drives.iloc[1]
+        self.assertAlmostEqual(second["swing"], -0.32)
+        self.assertEqual(second["swing_qtr"], 2)
+        # Drive 3 (AWY, the last): 0.45 -> final result (home won), seen by AWY.
+        self.assertAlmostEqual(drives.iloc[2]["swing"], -0.55)
+        self.assertEqual(gf.short_play_text("(14:20) (Shotgun) 1-A.Qb pass incomplete"), "1-A.Qb pass incomplete")
+        table = gf.drive_table(drives)
+        self.assertEqual(table.loc[2, "Biggest WP swing"], "−32.0%")
+        self.assertEqual(table.loc[1, "Swing play"], "Q1 15:00 · AWY punts 45 yards")
 
     def test_catalog_and_colors(self) -> None:
         cat = gf.game_catalog(sample_game())

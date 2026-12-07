@@ -1,13 +1,14 @@
 """Word export of the game report: every game played so far in one week, one section per game.
 
-Each game section has a title, the final score, the closing line and the closing implied win odds, a notes box
-above and below the graphics, and the graphics themselves: win probability, cumulative EPA, EPA per drive, and the
+Each game section has a title, the final score, the closing line and the implied win probability, a notes box
+above and below the graphics, and the graphics themselves: win probability (with the spread-implied win probability
+as a second line), cumulative EPA, EPA per drive, a table of each drive's biggest win-probability play, and the
 player EPA chart split into a quarterback chart and an RB/WR/TE chart.
 
 Closing numbers:
 
 * Line: nflverse ``spread_line`` (home margin; positive means the home team was favored) and ``total_line``.
-* Implied win odds: the schedule's closing moneylines with the vig removed (each side's implied probability divided
+* Implied win probability: the schedule's closing moneylines with the vig removed (each side's implied probability divided
   by their sum). When moneylines are missing, nflverse's spread-based ``vegas_home_wp`` on the game's first play.
 
 Charts become PNGs through plotly's kaleido engine; the document is written with python-docx.
@@ -32,12 +33,15 @@ EXPORT_COLUMNS = ["game_date", "start_time", "spread_line", "total_line"]
 CHART_WP = "Win probability"
 CHART_EPA_WORM = "Cumulative EPA"
 CHART_DRIVES = "EPA per drive"
+CHART_DRIVE_SWINGS = "Biggest WP play per drive"
 CHART_QB = "QB EPA"
 CHART_SKILL = "RB / WR / TE EPA"
-CHARTS = [CHART_WP, CHART_EPA_WORM, CHART_DRIVES, CHART_QB, CHART_SKILL]
+CHARTS = [CHART_WP, CHART_EPA_WORM, CHART_DRIVES, CHART_DRIVE_SWINGS, CHART_QB, CHART_SKILL]
 # Word headings the charts are grouped under, in document order.
+GROUP_FLOW = "Game flow"
 CHART_GROUPS = {
-    CHART_WP: "Game flow", CHART_EPA_WORM: "Game flow", CHART_DRIVES: "Game flow",
+    CHART_WP: GROUP_FLOW, CHART_EPA_WORM: GROUP_FLOW, CHART_DRIVES: GROUP_FLOW,
+    CHART_DRIVE_SWINGS: "Biggest win-probability play of each drive",
     CHART_QB: "Quarterbacks", CHART_SKILL: "Running backs, receivers and tight ends",
 }
 
@@ -61,6 +65,8 @@ class GameSection:
     subtitle: str
     facts: List[Tuple[str, str]]
     charts: List[ChartImage] = field(default_factory=list)
+    # Rows of (drive, team, result, WP swing, play) for the biggest win-probability play of each drive.
+    drive_swings: List[Tuple[str, str, str, str, str]] = field(default_factory=list)
 
 
 # ------------------------------------------------------------------ games and closing numbers
@@ -125,10 +131,6 @@ def _fmt_line(value: float) -> str:
     return f"{'−' if value > 0 else '+'}{text}"
 
 
-def _fmt_moneyline(value: float) -> str:
-    return f"{int(value):+d}".replace("-", "−")
-
-
 def line_text(home: str, away: str, spread_line: object, total_line: object) -> str:
     """'BUF −8.5 · Total 44.5' from nflverse's home-margin spread and the total."""
     spread, total = _number(spread_line), _number(total_line)
@@ -146,18 +148,15 @@ def line_text(home: str, away: str, spread_line: object, total_line: object) -> 
 
 def odds_text(home: str, away: str, home_moneyline: object = None, away_moneyline: object = None,
               spread_home_wp: object = None) -> str:
-    """Closing win odds, favorite first: from moneylines without the vig, else from the spread."""
+    """Implied win probability, favorite first ("LA 52.0% · KC 48.0%"): from the closing moneylines without the
+    vig, else from nflverse's spread-based win probability."""
     home_p = no_vig_home_probability(home_moneyline, away_moneyline)
-    if np.isfinite(home_p):
-        source = (f"moneylines {home} {_fmt_moneyline(float(home_moneyline))} / "
-                  f"{away} {_fmt_moneyline(float(away_moneyline))}, vig removed")
-    else:
+    if not np.isfinite(home_p):
         home_p = _number(spread_home_wp)
-        source = "from the closing spread (nflverse)"
     if not np.isfinite(home_p):
         return "Not available"
     sides = sorted(((home, home_p), (away, 1 - home_p)), key=lambda side: -side[1])
-    return " · ".join(f"{team} {p:.1%}" for team, p in sides) + f" ({source})"
+    return " · ".join(f"{team} {p:.1%}" for team, p in sides)
 
 
 def final_text(home: str, away: str, home_score: object, away_score: object) -> str:
@@ -198,7 +197,7 @@ def game_header(
     facts = [
         ("Final", final_text(home, away, game["total_home_score"], game["total_away_score"])),
         ("Closing line", line_text(home, away, pick("spread_line"), pick("total_line"))),
-        ("Closing implied win odds", odds_text(
+        ("Implied Win Probability", odds_text(
             home, away, schedule_row.get("home_moneyline"), schedule_row.get("away_moneyline"), spread_wp)),
     ]
     return title, subtitle, facts
@@ -234,7 +233,6 @@ def game_figures(
     colors: Dict[str, str],
     charts: Sequence[str] = tuple(CHARTS),
     layout: str = game_report.LAYOUT_PACKED,
-    spread_adjusted: bool = False,
     include_special_teams: bool = False,
 ) -> List[Tuple[str, go.Figure, float]]:
     """(chart, figure, width in inches) for one game, in CHARTS order; empty player charts are skipped."""
@@ -242,8 +240,7 @@ def game_figures(
     matchup = f"{away} @ {home}"
     out: List[Tuple[str, go.Figure, float]] = []
     if CHART_WP in charts:
-        fig = game_flow.build_wp_figure(plays, colors[home], colors[away], spread_adjusted=spread_adjusted,
-                                        height=420)
+        fig = game_flow.build_wp_figure(plays, colors[home], colors[away], height=420)
         out.append((CHART_WP, fig, PAGE_WIDTH_IN))
     if CHART_EPA_WORM in charts:
         out.append((CHART_EPA_WORM, game_flow.build_epa_worm(
@@ -354,10 +351,75 @@ def _notes_box(document, label: str) -> None:
     document.add_paragraph().paragraph_format.space_after = Pt(0)
 
 
+SWING_HEADERS = ("Drive", "Team", "Result", "WP swing", "Play")
+SWING_WIDTHS_IN = (0.5, 0.5, 0.85, 0.75, 4.4)
+
+
+def drive_swing_rows(plays: pd.DataFrame, include_special_teams: bool = False) -> List[Tuple[str, str, str, str, str]]:
+    """(drive, team, result, WP swing for the offense, "Q2 10:21 · play") for each drive of a game."""
+    drives = game_flow.with_wp_swings(plays, game_flow.drive_summary(plays, include_special_teams))
+    if drives.empty:
+        return []
+    rows = []
+    for r in drives.itertuples():
+        desc = r.swing_desc if isinstance(r.swing_desc, str) else ""
+        play = f"Q{int(r.swing_qtr)} {r.swing_time} · {desc}" if desc else ""
+        rows.append((str(r.seq), r.team, r.result or "—", game_flow.fmt_swing(r.swing), play))
+    return rows
+
+
+def _add_charts(document, charts: Sequence[ChartImage]) -> None:
+    from docx.shared import Inches
+
+    group = None
+    for chart in charts:
+        if CHART_GROUPS.get(chart.chart) != group:
+            group = CHART_GROUPS.get(chart.chart)
+            document.add_heading(group or chart.chart, level=2)
+        picture = document.add_paragraph()
+        picture.add_run().add_picture(io.BytesIO(chart.png), width=Inches(min(chart.width_in, PAGE_WIDTH_IN)))
+
+
+def _fixed_column_widths(table, widths_in: Sequence[float]) -> None:
+    """Word and LibreOffice honor column widths only with a fixed layout and a matching grid."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Inches
+
+    tbl_pr = table._tbl.tblPr
+    layout = OxmlElement("w:tblLayout")
+    layout.set(qn("w:type"), "fixed")
+    tbl_pr.append(layout)
+    for column, width in zip(table.columns, widths_in):
+        column.width = Inches(width)
+
+
+def _drive_swing_table(document, rows: Sequence[Tuple[str, str, str, str, str]]) -> None:
+    from docx.shared import Inches, Pt
+
+    table = document.add_table(rows=1, cols=len(SWING_HEADERS))
+    table.style = "Table Grid"
+    table.autofit = False
+    _fixed_column_widths(table, SWING_WIDTHS_IN)
+    for cell, text in zip(table.rows[0].cells, SWING_HEADERS):
+        cell.paragraphs[0].add_run(text).bold = True
+    for row in rows:
+        cells = table.add_row().cells
+        for cell, text in zip(cells, row):
+            cell.paragraphs[0].add_run(text)
+    for row in table.rows:
+        for cell, width in zip(row.cells, SWING_WIDTHS_IN):
+            cell.width = Inches(width)
+            for paragraph in cell.paragraphs:
+                paragraph.paragraph_format.space_after = Pt(0)
+                for run in paragraph.runs:
+                    run.font.size = Pt(8)
+    document.add_paragraph().paragraph_format.space_after = Pt(0)
+
+
 def build_week_document(title: str, subtitle: str, sections: Iterable[GameSection]) -> bytes:
     """Word document (bytes): a cover line, then one page-separated section per game."""
     from docx import Document
-    from docx.enum.text import WD_BREAK
     from docx.shared import Inches, Pt, RGBColor
 
     document = Document()
@@ -387,14 +449,14 @@ def build_week_document(title: str, subtitle: str, sections: Iterable[GameSectio
         document.add_paragraph().paragraph_format.space_after = Pt(0)
         _notes_box(document, "Notes (before the graphics)")
 
-        group = None
-        for chart in game.charts:
-            if CHART_GROUPS.get(chart.chart) != group:
-                group = CHART_GROUPS.get(chart.chart)
-                document.add_heading(group or chart.chart, level=2)
-            picture = document.add_paragraph()
-            picture.add_run().add_picture(io.BytesIO(chart.png), width=Inches(min(chart.width_in, PAGE_WIDTH_IN)))
-        if not game.charts:
+        flow = [c for c in game.charts if CHART_GROUPS.get(c.chart) == GROUP_FLOW]
+        players = [c for c in game.charts if CHART_GROUPS.get(c.chart) != GROUP_FLOW]
+        _add_charts(document, flow)
+        if game.drive_swings:
+            document.add_heading(CHART_GROUPS[CHART_DRIVE_SWINGS], level=2)
+            _drive_swing_table(document, game.drive_swings)
+        _add_charts(document, players)
+        if not game.charts and not game.drive_swings:
             document.add_paragraph("No graphics for this game.")
         _notes_box(document, "Notes (after the graphics)")
 
@@ -413,7 +475,6 @@ def build_week_report(
     charts: Sequence[str] = tuple(CHARTS),
     layout: str = game_report.LAYOUT_PACKED,
     min_plays: int = 1,
-    spread_adjusted: bool = False,
     include_special_teams: bool = False,
     progress: Optional[Callable[[int, int, str], None]] = None,
 ) -> bytes:
@@ -433,12 +494,13 @@ def build_week_report(
             game_segments = segments[segments["game_id"] == game["game_id"]]
             game_segments = game_report.filter_min_plays(game_segments, game_report.GROUP_PLAYER_GAME, min_plays)
             figures = game_figures(plays, game_segments, colors_for(home, away), charts, layout,
-                                   spread_adjusted, include_special_teams)
+                                   include_special_teams)
             images = [
                 ChartImage(chart, renderer.png(fig, round(IMAGE_WIDTH_PX * width / PAGE_WIDTH_IN)), width)
                 for chart, fig, width in figures
             ]
-            sections.append(GameSection(title, subtitle, facts, images))
+            swings = drive_swing_rows(plays, include_special_teams) if CHART_DRIVE_SWINGS in charts else []
+            sections.append(GameSection(title, subtitle, facts, images, swings))
     if progress is not None:
         progress(len(games), len(games), "Writing the document")
     first = games.iloc[0] if not games.empty else None

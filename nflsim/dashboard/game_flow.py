@@ -11,15 +11,20 @@ Definitions:
   plays. Special-teams plays (kickoffs, punts, field goals, extra points and
   penalties on them) count only when ``include_special_teams`` is set. EPA is
   credited to ``posteam`` either way, as nflverse does.
-* Win probability is nflverse's pre-snap ``home_wp`` (or ``vegas_home_wp``, which
-  also uses the closing spread); the worm ends at the final result.
+* Win probability is nflverse's pre-snap ``home_wp``; the chart also draws
+  ``vegas_home_wp`` (which also uses the closing spread) as a second line. Both end at
+  the final result.
+* A drive's biggest win-probability play is the play on the drive (special teams
+  included) whose pre-snap ``home_wp`` differs most from the next play's (or, for the
+  game's last play, from the final result), seen from the drive's offense.
 * Drives use nflverse ``fixed_drive``; drive EPA is the sum of EPA on the drive's
   counted plays.
 """
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence
+import re
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -146,6 +151,67 @@ def drive_summary(plays: pd.DataFrame, include_special_teams: bool = False) -> p
     return drives
 
 
+_LEADING_TAGS = re.compile(r"^(?:\([^)]*\)\s*)+")
+
+
+def short_play_text(desc: object) -> str:
+    """Play description without the leading clock and formation tags ("(10:21) (Shotgun) ")."""
+    return _LEADING_TAGS.sub("", str(desc)).strip() if isinstance(desc, str) else ""
+
+
+def home_wp_shifts(plays: pd.DataFrame) -> pd.Series:
+    """Change in home win probability across each play with a pre-snap ``home_wp``: the next such play's
+    value (or the final result after the last one) minus its own. NaN for plays without one."""
+    if "home_wp" not in plays:
+        return pd.Series(np.nan, index=plays.index)
+    x, wp, _ = _wp_series(plays, "home_wp")
+    rated = plays.index[plays["home_wp"].notna()]
+    return pd.Series(np.diff(wp), index=rated).reindex(plays.index)
+
+
+def drive_wp_swings(plays: pd.DataFrame, drives: pd.DataFrame) -> pd.DataFrame:
+    """Per drive (by ``drive``): the play with the largest win-probability change, as seen by the drive's
+    offense (``swing`` > 0 helped the offense), with its quarter, clock and description."""
+    columns = ["drive", "swing", "swing_qtr", "swing_time", "swing_desc"]
+    if drives.empty or "fixed_drive" not in plays:
+        return pd.DataFrame(columns=columns)
+    shift = home_wp_shifts(plays)
+    on_drive = plays.assign(_shift=shift)
+    on_drive = on_drive[on_drive["fixed_drive"].isin(drives["drive"]) & on_drive["_shift"].notna()]
+    if on_drive.empty:
+        return pd.DataFrame(columns=columns)
+    teams = dict(zip(drives["drive"], drives["team"]))
+    home = plays["home_team"].iloc[0]
+    offense = on_drive["fixed_drive"].astype(int).map(teams)
+    on_drive = on_drive.assign(_swing=np.where(offense == home, on_drive["_shift"], -on_drive["_shift"]))
+    best = on_drive.loc[on_drive["_swing"].abs().groupby(on_drive["fixed_drive"]).idxmax()]
+    return pd.DataFrame({
+        "drive": best["fixed_drive"].astype(int).to_numpy(),
+        "swing": best["_swing"].to_numpy(dtype=float),
+        "swing_qtr": best["qtr"].astype(int).to_numpy(),
+        "swing_time": best["time"].astype(str).to_numpy(),
+        "swing_desc": [short_play_text(d) for d in best["desc"]],
+    })
+
+
+def with_wp_swings(plays: pd.DataFrame, drives: pd.DataFrame) -> pd.DataFrame:
+    """``drives`` plus the biggest win-probability play of each drive (see ``drive_wp_swings``)."""
+    if drives.empty:
+        return drives
+    return drives.merge(drive_wp_swings(plays, drives), on="drive", how="left")
+
+
+def fmt_swing(value: object) -> str:
+    """Win-probability change in points, e.g. "+18.3%" / "−4.0%"."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if not np.isfinite(number):
+        return ""
+    return f"{number:+.1%}".replace("-", "−")
+
+
 def drive_table(drives: pd.DataFrame) -> pd.DataFrame:
     """Display version of ``drive_summary``."""
     table = drives[[
@@ -157,6 +223,12 @@ def drive_table(drives: pd.DataFrame) -> pd.DataFrame:
         "result": "Result", "epa": "EPA", "epa_per_play": "EPA/play", "success_rate": "Success",
     })
     table["Yards"] = table["Yards"].astype(int)
+    if "swing" in drives:
+        table["Biggest WP swing"] = drives["swing"].map(fmt_swing).to_numpy()
+        table["Swing play"] = [
+            f"Q{int(q)} {t} · {d}" if isinstance(d, str) and d else ""
+            for q, t, d in zip(drives["swing_qtr"].fillna(0), drives["swing_time"].fillna(""), drives["swing_desc"])
+        ]
     return table.set_index("Drive").round({"EPA": 2, "EPA/play": 2, "Success": 2})
 
 
@@ -183,27 +255,34 @@ def _hover_text(plays: pd.DataFrame) -> List[str]:
     ]
 
 
+WP_LINE_COLOR = "#3d3d3a"
+SPREAD_WP_LINE_COLOR = "#6250d6"
+
+
+def _wp_series(plays: pd.DataFrame, column: str) -> Tuple[np.ndarray, np.ndarray, List[str]]:
+    """(elapsed, home win probability, hover) for ``column``, ending at the final result."""
+    home, away = plays["home_team"].iloc[0], plays["away_team"].iloc[0]
+    wp_plays = plays[plays[column].notna()] if column in plays else plays.iloc[0:0]
+    final_home = plays["total_home_score"].iloc[-1]
+    final_away = plays["total_away_score"].iloc[-1]
+    final_wp = 1.0 if final_home > final_away else 0.0 if final_home < final_away else 0.5
+    x = np.append(wp_plays["elapsed"].to_numpy(dtype=float), float(plays["elapsed"].max()))
+    wp = np.append(wp_plays[column].to_numpy(dtype=float), final_wp)
+    hover = _hover_text(wp_plays) + [f"Final: {away} {int(final_away)} – {home} {int(final_home)}"]
+    return x, wp, hover
+
+
 def build_wp_figure(
     plays: pd.DataFrame,
     home_color: str,
     away_color: str,
-    spread_adjusted: bool = False,
     height: int = 340,
 ) -> go.Figure:
-    """Home win probability over game time, filled toward whichever team leads."""
+    """Home win probability over game time, filled toward whichever team leads, with the spread-implied
+    win probability (nflverse ``vegas_home_wp``) as a second line."""
     home, away = plays["home_team"].iloc[0], plays["away_team"].iloc[0]
-    column = "vegas_home_wp" if spread_adjusted else "home_wp"
-    wp_plays = plays[plays[column].notna()]
-    x = wp_plays["elapsed"].to_numpy(dtype=float)
-    wp = wp_plays[column].to_numpy(dtype=float)
-    hover = _hover_text(wp_plays)
-    final_home = plays["total_home_score"].iloc[-1]
-    final_away = plays["total_away_score"].iloc[-1]
     end = float(plays["elapsed"].max())
-    final_wp = 1.0 if final_home > final_away else 0.0 if final_home < final_away else 0.5
-    x = np.append(x, end)
-    wp = np.append(wp, final_wp)
-    hover.append(f"Final: {away} {int(final_away)} – {home} {int(final_home)}")
+    x, wp, hover = _wp_series(plays, "home_wp")
 
     fig = go.Figure()
     for team, color, clipped in (
@@ -217,15 +296,24 @@ def build_wp_figure(
             fillcolor=_with_alpha(color, 0.28), hoverinfo="skip", name=f"{team} ahead", showlegend=False,
         ))
     fig.add_trace(go.Scatter(
-        x=x, y=wp, mode="lines", line=dict(color="#3d3d3a", width=2, shape="hv"), name=f"{home} win %",
-        text=hover, hovertemplate=f"{home} win %{{y:.0%}}<br>%{{text}}<extra></extra>", showlegend=False,
+        x=x, y=wp, mode="lines", line=dict(color=WP_LINE_COLOR, width=2, shape="hv"), name="Win probability",
+        text=hover, hovertemplate=f"{home} win %{{y:.0%}}<br>%{{text}}<extra></extra>",
     ))
+    if "vegas_home_wp" in plays and plays["vegas_home_wp"].notna().any():
+        sx, swp, shover = _wp_series(plays, "vegas_home_wp")
+        fig.add_trace(go.Scatter(
+            x=sx, y=swp, mode="lines", line=dict(color=SPREAD_WP_LINE_COLOR, width=1.75, dash="dash", shape="hv"),
+            name="Spread-implied win probability", text=shover,
+            hovertemplate=f"{home} spread-implied win %{{y:.0%}}<br>%{{text}}<extra></extra>",
+        ))
     fig.add_hline(y=0.5, line=dict(color="rgba(128,128,128,0.6)", width=1))
     _quarter_axis(fig, end)
     fig.update_layout(
-        title=f"Win probability{' (spread-adjusted)' if spread_adjusted else ''}",
+        title="Win probability",
         height=height, margin=dict(t=50, b=30, l=60, r=60), hovermode="closest",
         plot_bgcolor="rgba(0,0,0,0)",
+        # Filled traces flip plotly's default legend order; keep Win probability first.
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, traceorder="normal"),
         yaxis=dict(range=[0, 1], tickvals=[0, 0.25, 0.5, 0.75, 1],
                    ticktext=[f"{away} 100%", f"{away} 75%", "50%", f"{home} 75%", f"{home} 100%"],
                    gridcolor="rgba(128,128,128,0.15)", zeroline=False),
