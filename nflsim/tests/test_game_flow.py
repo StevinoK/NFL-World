@@ -88,6 +88,8 @@ class GameFlowTest(unittest.TestCase):
         self.assertAlmostEqual(finals["HOM offense"], 2.4)
         drive_fig = gf.build_drive_figure(gf.drive_summary(self.plays), colors)
         self.assertEqual({t.name for t in drive_fig.data}, {"HOM", "AWY"})
+        # Bars are narrower than one drive slot, so neighbouring drives never overlap.
+        self.assertTrue(all(t.width == gf.DRIVE_BAR_WIDTH < 1 for t in drive_fig.data))
 
     def test_wp_figure_draws_both_win_probability_lines(self) -> None:
         wp = gf.build_wp_figure(self.plays, "#2a78d6", "#eb6834")

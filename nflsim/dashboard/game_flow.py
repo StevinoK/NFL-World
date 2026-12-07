@@ -438,6 +438,9 @@ def build_epa_worm(
     return fig
 
 
+DRIVE_BAR_WIDTH = 0.75  # share of one drive slot
+
+
 def build_drive_figure(drives: pd.DataFrame, colors: Dict[str, str], height: int = 360) -> go.Figure:
     """Bar per drive in game order: height = drive EPA, color = offense, label = result."""
     fig = go.Figure()
@@ -450,6 +453,9 @@ def build_drive_figure(drives: pd.DataFrame, colors: Dict[str, str], height: int
             (own["success_rate"].fillna(0) * 100).round(0),
         ], axis=-1)
         fig.add_trace(go.Bar(
+            # Each team's drives sit on alternate slots; without a fixed width plotly sizes the bars for
+            # that wider spacing and neighbouring drives overlap.
+            width=DRIVE_BAR_WIDTH,
             x=own["seq"], y=own["epa"], name=team, marker=dict(color=colors[team]),
             text=own["result_short"], textposition="outside", cliponaxis=False,
             textfont=dict(size=11), customdata=custom,
@@ -470,10 +476,11 @@ def build_drive_figure(drives: pd.DataFrame, colors: Dict[str, str], height: int
     span = max(float(drives["epa"].abs().max()), 1.0)
     fig.add_hline(y=0, line=dict(color="#52514e", width=1))
     fig.update_layout(
-        title="EPA per drive", height=height, barmode="overlay", bargap=0.25,
+        title="EPA per drive", height=height, barmode="overlay",
         margin=dict(t=60, b=40, l=60, r=20), plot_bgcolor="rgba(0,0,0,0)", hovermode="closest",
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-        xaxis=dict(title="Drive", tickmode="linear", dtick=1, showgrid=False, zeroline=False),
+        xaxis=dict(title="Drive", tickmode="linear", dtick=1, showgrid=False, zeroline=False,
+                   range=[0.4, len(drives) + 0.6]),
         yaxis=dict(title="EPA", range=[-span * 1.25, span * 1.25], gridcolor="rgba(128,128,128,0.15)",
                    zeroline=False),
     )
