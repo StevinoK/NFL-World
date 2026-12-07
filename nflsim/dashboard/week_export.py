@@ -65,8 +65,8 @@ class GameSection:
     subtitle: str
     facts: List[Tuple[str, str]]
     charts: List[ChartImage] = field(default_factory=list)
-    # Rows of (drive, team, result, WP swing, play) for the biggest win-probability play of each drive.
-    drive_swings: List[Tuple[str, str, str, str, str]] = field(default_factory=list)
+    # The biggest win-probability play of each drive.
+    drive_swings: List["SwingRow"] = field(default_factory=list)
 
 
 # ------------------------------------------------------------------ games and closing numbers
@@ -351,21 +351,55 @@ def _notes_box(document, label: str) -> None:
     document.add_paragraph().paragraph_format.space_after = Pt(0)
 
 
-SWING_HEADERS = ("Drive", "Team", "Result", "WP swing", "Play")
-SWING_WIDTHS_IN = (0.5, 0.5, 0.85, 0.75, 4.4)
+@dataclass
+class SwingRow:
+    """One drive's biggest win-probability play, for the drive swing table."""
+    drive: int
+    team: str
+    team_color: str
+    result: str
+    when: str
+    play: str
+    swing: float
 
 
-def drive_swing_rows(plays: pd.DataFrame, include_special_teams: bool = False) -> List[Tuple[str, str, str, str, str]]:
-    """(drive, team, result, WP swing for the offense, "Q2 10:21 · play") for each drive of a game."""
+SWING_HEADERS = ("Drive", "Offense", "Result", "When", "Play", "WP swing")
+SWING_WIDTHS_IN = (0.5, 0.75, 1.1, 0.6, 3.2, 0.85)
+SWING_ALIGN_RIGHT = {0, 5}
+SWING_SUBTITLE = "The play on each drive that moved win probability the most, from the offense's point of view."
+SWING_SOURCE = "Win probability: nflverse play-by-play."
+TABLE_FONT = "Arial"
+INK, MUTED, RULE, HEAD_RULE = "222222", "6B6B6B", "E3E3E3", "222222"
+GAIN_RGB, LOSS_RGB = (26, 152, 80), (215, 48, 39)
+SWING_SCALE = 0.30  # a swing this large (or larger) gets the strongest tint
+
+
+def drive_swing_rows(
+    plays: pd.DataFrame, colors: Optional[Dict[str, str]] = None, include_special_teams: bool = False
+) -> List[SwingRow]:
+    """The biggest win-probability play of each drive of a game, in drive order."""
     drives = game_flow.with_wp_swings(plays, game_flow.drive_summary(plays, include_special_teams))
-    if drives.empty:
-        return []
+    colors = colors or {}
     rows = []
     for r in drives.itertuples():
         desc = r.swing_desc if isinstance(r.swing_desc, str) else ""
-        play = f"Q{int(r.swing_qtr)} {r.swing_time} · {desc}" if desc else ""
-        rows.append((str(r.seq), r.team, r.result or "—", game_flow.fmt_swing(r.swing), play))
+        rows.append(SwingRow(
+            drive=int(r.seq), team=r.team, team_color=colors.get(r.team) or "#8f8e88",
+            # nflverse calls the last drive of regulation or overtime "End of half" too.
+            result="End of game" if r.result == "End of half" and r.qtr >= 4 else (r.result or "—"),
+            when=f"Q{int(r.swing_qtr)} {game_flow.fmt_clock(r.swing_time)}" if desc else "",
+            play=desc, swing=float(r.swing) if pd.notna(r.swing) else float("nan"),
+        ))
     return rows
+
+
+def swing_fill(swing: float) -> Optional[str]:
+    """Background hex for a WP swing cell: green for gains, red for losses, stronger for bigger swings."""
+    if not np.isfinite(swing) or swing == 0:
+        return None
+    base = GAIN_RGB if swing > 0 else LOSS_RGB
+    alpha = 0.12 + 0.5 * min(abs(swing) / SWING_SCALE, 1.0)
+    return "".join(f"{round(255 + (c - 255) * alpha):02X}" for c in base)
 
 
 def _add_charts(document, charts: Sequence[ChartImage]) -> None:
@@ -380,41 +414,147 @@ def _add_charts(document, charts: Sequence[ChartImage]) -> None:
         picture.add_run().add_picture(io.BytesIO(chart.png), width=Inches(min(chart.width_in, PAGE_WIDTH_IN)))
 
 
+# Schema order of w:tblPr children; Word rejects files with them out of order.
+_TBL_PR_ORDER = [
+    "tblStyle", "tblpPr", "tblOverlap", "bidiVisual", "tblStyleRowBandSize", "tblStyleColBandSize", "tblW", "jc",
+    "tblCellSpacing", "tblInd", "tblBorders", "shd", "tblLayout", "tblCellMar", "tblLook",
+]
+
+
+def _insert_tbl_pr(table, element) -> None:
+    """Put ``element`` into the table's properties at its schema position."""
+    from docx.oxml.ns import qn
+
+    tbl_pr = table._tbl.tblPr
+    rank = _TBL_PR_ORDER.index(element.tag.split("}")[1])
+    for existing in tbl_pr.findall(qn(f"w:{element.tag.split('}')[1]}")):
+        tbl_pr.remove(existing)
+    for child in tbl_pr:
+        name = child.tag.split("}")[1]
+        if name in _TBL_PR_ORDER and _TBL_PR_ORDER.index(name) > rank:
+            child.addprevious(element)
+            return
+    tbl_pr.append(element)
+
+
 def _fixed_column_widths(table, widths_in: Sequence[float]) -> None:
     """Word and LibreOffice honor column widths only with a fixed layout and a matching grid."""
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
     from docx.shared import Inches
 
-    tbl_pr = table._tbl.tblPr
     layout = OxmlElement("w:tblLayout")
     layout.set(qn("w:type"), "fixed")
-    tbl_pr.append(layout)
+    _insert_tbl_pr(table, layout)
     for column, width in zip(table.columns, widths_in):
         column.width = Inches(width)
 
 
-def _drive_swing_table(document, rows: Sequence[Tuple[str, str, str, str, str]]) -> None:
+def _xml(tag: str, **attrs):
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    element = OxmlElement(tag)
+    for key, value in attrs.items():
+        element.set(qn(f"w:{key}"), str(value))
+    return element
+
+
+def _cell_style(cell, bottom: Optional[Tuple[int, str]] = None, fill: Optional[str] = None) -> None:
+    """Cell borders (bottom rule only), background and vertical centering."""
+    tc_pr = cell._tc.get_or_add_tcPr()
+    borders = _xml("w:tcBorders")
+    for edge in ("top", "left", "right"):
+        borders.append(_xml(f"w:{edge}", val="nil"))
+    if bottom:
+        borders.append(_xml("w:bottom", val="single", sz=bottom[0], color=bottom[1], space=0))
+    else:
+        borders.append(_xml("w:bottom", val="nil"))
+    tc_pr.append(borders)
+    if fill:
+        tc_pr.append(_xml("w:shd", val="clear", color="auto", fill=fill))
+    tc_pr.append(_xml("w:vAlign", val="center"))
+
+
+def _styled_run(paragraph, text: str, size: float, color: str = INK, bold: bool = False):
+    from docx.shared import Pt, RGBColor
+
+    run = paragraph.add_run(text)
+    run.font.name = TABLE_FONT
+    run.font.size = Pt(size)
+    run.font.bold = bold
+    run.font.color.rgb = RGBColor.from_string(color)
+    return run
+
+
+def _note(document, text: str, size: float, color: str = MUTED, after: float = 4.0) -> None:
+    from docx.shared import Pt
+
+    paragraph = document.add_paragraph()
+    paragraph.paragraph_format.space_after = Pt(after)
+    paragraph.paragraph_format.keep_with_next = True
+    _styled_run(paragraph, text, size, color)
+
+
+def _drive_swing_table(document, rows: Sequence[SwingRow]) -> None:
+    """Datawrapper-style table: no grid, a dark rule under the header, hairlines between rows, team color
+    chips and a green/red tint on the WP swing column."""
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.shared import Inches, Pt
 
+    _note(document, SWING_SUBTITLE, 9)
     table = document.add_table(rows=1, cols=len(SWING_HEADERS))
-    table.style = "Table Grid"
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
     table.autofit = False
     _fixed_column_widths(table, SWING_WIDTHS_IN)
-    for cell, text in zip(table.rows[0].cells, SWING_HEADERS):
-        cell.paragraphs[0].add_run(text).bold = True
-    for row in rows:
-        cells = table.add_row().cells
-        for cell, text in zip(cells, row):
-            cell.paragraphs[0].add_run(text)
-    for row in table.rows:
-        for cell, width in zip(row.cells, SWING_WIDTHS_IN):
+    margins = _xml("w:tblCellMar")
+    for edge, width in (("top", 50), ("left", 80), ("bottom", 50), ("right", 80)):
+        margins.append(_xml(f"w:{edge}", w=width, type="dxa"))
+    _insert_tbl_pr(table, margins)
+
+    def fill_row(cells, values, header: bool = False, last: bool = False) -> None:
+        for n, (cell, value) in enumerate(zip(cells, values)):
+            paragraph = cell.paragraphs[0]
+            paragraph.paragraph_format.space_after = Pt(0)
+            paragraph.paragraph_format.space_before = Pt(0)
+            if n in SWING_ALIGN_RIGHT:
+                paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            if header:
+                _styled_run(paragraph, value, 8, MUTED, bold=True)
+                _cell_style(cell, bottom=(12, HEAD_RULE))
+                continue
+            row: SwingRow = value
+            fill = None
+            if n == 0:
+                _styled_run(paragraph, str(row.drive), 8.5, MUTED)
+            elif n == 1:
+                _styled_run(paragraph, "\u25A0 ", 9, row.team_color.lstrip("#").upper())
+                _styled_run(paragraph, row.team, 8.5, INK, bold=True)
+            elif n == 2:
+                _styled_run(paragraph, row.result, 8.5)
+            elif n == 3:
+                _styled_run(paragraph, row.when, 8.5, MUTED)
+            elif n == 4:
+                _styled_run(paragraph, row.play, 8.5)
+            else:
+                _styled_run(paragraph, game_flow.fmt_swing(row.swing), 8.5, INK, bold=True)
+                fill = swing_fill(row.swing)
+            # Hairlines between rows; the table closes with a darker rule.
+            _cell_style(cell, bottom=(8, HEAD_RULE) if last else (4, RULE), fill=fill)
+
+    header = table.rows[0]
+    fill_row(header.cells, SWING_HEADERS, header=True)
+    header_pr = header._tr.get_or_add_trPr()
+    header_pr.append(_xml("w:tblHeader"))
+    for n, row in enumerate(rows):
+        table_row = table.add_row()
+        table_row._tr.get_or_add_trPr().append(_xml("w:cantSplit"))
+        fill_row(table_row.cells, [row] * len(SWING_HEADERS), last=n == len(rows) - 1)
+    for table_row in table.rows:
+        for cell, width in zip(table_row.cells, SWING_WIDTHS_IN):
             cell.width = Inches(width)
-            for paragraph in cell.paragraphs:
-                paragraph.paragraph_format.space_after = Pt(0)
-                for run in paragraph.runs:
-                    run.font.size = Pt(8)
-    document.add_paragraph().paragraph_format.space_after = Pt(0)
+    _note(document, SWING_SOURCE, 7.5, after=8)
 
 
 def build_week_document(title: str, subtitle: str, sections: Iterable[GameSection]) -> bytes:
@@ -493,13 +633,15 @@ def build_week_report(
             title, subtitle, facts = game_header(game, plays, schedule_row, team_names)
             game_segments = segments[segments["game_id"] == game["game_id"]]
             game_segments = game_report.filter_min_plays(game_segments, game_report.GROUP_PLAYER_GAME, min_plays)
-            figures = game_figures(plays, game_segments, colors_for(home, away), charts, layout,
+            colors = colors_for(home, away)
+            figures = game_figures(plays, game_segments, colors, charts, layout,
                                    include_special_teams)
             images = [
                 ChartImage(chart, renderer.png(fig, round(IMAGE_WIDTH_PX * width / PAGE_WIDTH_IN)), width)
                 for chart, fig, width in figures
             ]
-            swings = drive_swing_rows(plays, include_special_teams) if CHART_DRIVE_SWINGS in charts else []
+            swings = (drive_swing_rows(plays, colors, include_special_teams)
+                      if CHART_DRIVE_SWINGS in charts else [])
             sections.append(GameSection(title, subtitle, facts, images, swings))
     if progress is not None:
         progress(len(games), len(games), "Writing the document")

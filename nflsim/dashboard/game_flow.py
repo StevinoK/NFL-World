@@ -152,11 +152,87 @@ def drive_summary(plays: pd.DataFrame, include_special_teams: bool = False) -> p
 
 
 _LEADING_TAGS = re.compile(r"^(?:\([^)]*\)\s*)+")
+_REVIEW_START = re.compile(r"(?:^|\.\s+)((?:The Replay Official|[A-Z][A-Za-z. ]{1,25}?) (?:reviewed|challenged)\b)")
+_REVIEW = re.compile(
+    r"^.*?\b(?:REVERSED|[Uu]pheld|confirmed|stands|overturned)\b[^.]*\.\s*(?:The ruling on the field stands\.\s*)?"
+)
+_NAME = r"[A-Z][\w'-]*\.[A-Z][\w'-]*"
+_TIMEOUT = re.compile(r"\bTimeout #\d by [A-Z]{2,3} at \d{1,2}:\d{2}\.\s*")
+_ASIDES = re.compile(r"\s*(?:\([^)]*\)|\[[^\]]*\])")
+_JERSEY = re.compile(r"\b\d{1,2}-(?=[A-Z])")
+_SNAPPERS = re.compile(r",?\s*\b(?:Center|Holder)-" + _NAME)
+_FILLER = re.compile(
+    r",?\s*\b(?:(?:touchdown,? )?nullified by penalty|touched(?: at [A-Z]{2,3} \d{1,2})?|downed by (?:[A-Z]{2,3}-)?" + _NAME + r")"
+    r"|\s*\*\* Injury Update:.*?returned to the game\."
+    r"|\s*The fumble was assisted by replay\.|\s*(?:[A-Z]{2,3}-)?" + _NAME + r" was injured during the play\.",
+    re.IGNORECASE,
+)
+_TEAM_PREFIX = re.compile(r"\b[A-Z]{2,3}-(?=" + _NAME + r")")
+_RETURNER = re.compile(r"(^|\.\s+)(" + _NAME + r") for\b")
+_SPOT = re.compile(
+    r"\s*(?:\b(?:pushed|ran) ob at|\bto|\bat) (?:[A-Z]{2,3} )?\d{1,2}(?=\s+for\b|[.,;]|$)"
+)
+_PENALTY = re.compile(
+    r"\bPENALTY on ([A-Z]{2,3})(?:-[^,]+)?, ([^,.]+?)(?:, (?:\d+ yards?|offsetting)[^.]*?)?"
+    r"(?:, enforced at [^.]*?)?(?:\s*-\s*(No Play))?\.",
+    re.IGNORECASE,
+)
+_DECLINED = re.compile(r"\s*\bPenalty on [A-Z]{2,3}(?:-[^,]+)?, [^,]+, declined\.", re.IGNORECASE)
+_ELIGIBLE = re.compile(r"\b[A-Z][\w.'-]* reported in as eligible\.\s*")
+_KICK_SPOT = re.compile(r"\s+from [A-Z]{2,3} \d{1,2}\b")
+_RUN_GAP = re.compile(r"\b(?:(?:left|right) (?:end|tackle|guard)|up the middle)\b")
+_PASS = re.compile(r"\bpass (incomplete )?(short|deep) (?:left|right|middle)\b")
+_SCRAMBLE = re.compile(r"\bscrambles run\b")
+_SHOUTED = re.compile(r"\b[A-Z]{4,}\b")
+
+
+def _penalty(match: "re.Match[str]") -> str:
+    text = f"Penalty on {match.group(1)}: {match.group(2).strip()}"
+    return text + (", no play." if match.group(3) else ".")
 
 
 def short_play_text(desc: object) -> str:
-    """Play description without the leading clock and formation tags ("(10:21) (Shotgun) ")."""
-    return _LEADING_TAGS.sub("", str(desc)).strip() if isinstance(desc, str) else ""
+    """Readable play description: no clock, formation, tackler, snapper or holder tags, jersey numbers or ball
+    spots; penalties shortened to "Penalty on KC: Offensive Holding (no play)"; shouted words in lower case.
+
+    "(10:21) (Shotgun) 15-P.Mahomes pass short left to 4-R.Rice to KC 42 for 13 yards (3-K.Curl)."
+    -> "P.Mahomes short pass to R.Rice for 13 yards"
+    """
+    if not isinstance(desc, str):
+        return ""
+    text = _LEADING_TAGS.sub("", desc.strip())
+    review = _REVIEW_START.search(text)
+    if review:  # keep the play as finally ruled: what follows a reversal, else what came before the review
+        start = review.start(1)
+        after = _REVIEW.sub("", text[start:], count=1)
+        reversed_ = "REVERSED" in text[start:] or "overturned" in text[start:]
+        text = after if reversed_ and after.strip() else text[:start]
+    text = _TIMEOUT.sub("", text)
+    text = _LEADING_TAGS.sub("", text)
+    text = _ASIDES.sub("", text)
+    text = _JERSEY.sub("", text)
+    text = _SNAPPERS.sub("", text)
+    text = _FILLER.sub("", text)
+    text = _ELIGIBLE.sub("", text)
+    text = _DECLINED.sub("", text + ".")
+    text = _PENALTY.sub(_penalty, text)
+    text = _TEAM_PREFIX.sub("", text)
+    text = re.sub(r", Touchback\b", ", touchback", text)
+    text = _KICK_SPOT.sub("", text)
+    text = _RUN_GAP.sub("run", text)
+    text = _SCRAMBLE.sub("scrambles", text)
+    text = _PASS.sub(lambda m: f"{'incomplete ' if m.group(1) else ''}{m.group(2)} pass", text)
+    text = _SPOT.sub("", text)
+    text = _SHOUTED.sub(lambda m: m.group(0).lower(), text)
+    text = _RETURNER.sub(r"\1\2 returns for", text)
+    text = re.sub(r"\bfor -(\d)", r"for −\1", text)
+    text = re.sub(r"\bfor (−?1) yards\b", r"for \1 yard", text)
+    text = re.sub(r"\bNo Good(, Wide (?:Left|Right))?", lambda m: m.group(0).lower(), text)
+    text = re.sub(r"\s+([.,;])", r"\1", text)
+    text = re.sub(r"([.,;])\1+", r"\1", text)
+    text = re.sub(r"\s{2,}", " ", text).strip(" .,;")
+    text = re.sub(r"([.;]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), text)
+    return text[:1].upper() + text[1:]
 
 
 def home_wp_shifts(plays: pd.DataFrame) -> pd.Series:
@@ -201,6 +277,12 @@ def with_wp_swings(plays: pd.DataFrame, drives: pd.DataFrame) -> pd.DataFrame:
     return drives.merge(drive_wp_swings(plays, drives), on="drive", how="left")
 
 
+def fmt_clock(clock: object) -> str:
+    """Game clock without a leading zero: "05:12" -> "5:12", "00:39" -> "0:39"."""
+    text = str(clock) if isinstance(clock, str) else ""
+    return re.sub(r"^0(?=\d:)", "", text)
+
+
 def fmt_swing(value: object) -> str:
     """Win-probability change in points, e.g. "+18.3%" / "−4.0%"."""
     try:
@@ -226,7 +308,7 @@ def drive_table(drives: pd.DataFrame) -> pd.DataFrame:
     if "swing" in drives:
         table["Biggest WP swing"] = drives["swing"].map(fmt_swing).to_numpy()
         table["Swing play"] = [
-            f"Q{int(q)} {t} · {d}" if isinstance(d, str) and d else ""
+            f"Q{int(q)} {fmt_clock(t)} · {d}" if isinstance(d, str) and d else ""
             for q, t, d in zip(drives["swing_qtr"].fillna(0), drives["swing_time"].fillna(""), drives["swing_desc"])
         ]
     return table.set_index("Drive").round({"EPA": 2, "EPA/play": 2, "Success": 2})

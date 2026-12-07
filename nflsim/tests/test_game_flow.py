@@ -111,10 +111,49 @@ class GameFlowTest(unittest.TestCase):
         self.assertEqual(second["swing_qtr"], 2)
         # Drive 3 (AWY, the last): 0.45 -> final result (home won), seen by AWY.
         self.assertAlmostEqual(drives.iloc[2]["swing"], -0.55)
-        self.assertEqual(gf.short_play_text("(14:20) (Shotgun) 1-A.Qb pass incomplete"), "1-A.Qb pass incomplete")
+        self.assertEqual(gf.short_play_text("(14:20) (Shotgun) 1-A.Qb pass incomplete"), "A.Qb pass incomplete")
         table = gf.drive_table(drives)
         self.assertEqual(table.loc[2, "Biggest WP swing"], "−32.0%")
         self.assertEqual(table.loc[1, "Swing play"], "Q1 15:00 · AWY punts 45 yards")
+
+    def test_play_text_is_cleaned(self) -> None:
+        cases = {
+            "(10:21) (Shotgun) 15-P.Mahomes pass short left to 4-R.Rice to KC 42 for 13 yards (3-K.Curl).":
+                "P.Mahomes short pass to R.Rice for 13 yards",
+            "(11:21) 17-J.Allen pass short left to 4-J.Cook pushed ob at BUF 35 for 12 yards (32-T.Simpson).":
+                "J.Allen short pass to J.Cook for 12 yards",
+            "(4:56) (No Huddle, Shotgun) 17-D.Jones sacked at IND 20 for -4 yards (44-T.Walker).":
+                "D.Jones sacked for −4 yards",
+            "(7:20) 92-H.Mevis 48 yard field goal is No Good, Wide Left, Center-49-J.Cardona, Holder-42-E.Evans.":
+                "H.Mevis 48 yard field goal is no good, wide left",
+            "(6:44) 3-J.Fox punts 44 yards to ATL 12, Center-49-H.Hatten. 14-O.Zaccheaus to ATL 16 for 4 yards "
+            "(25-J.Saylors).": "J.Fox punts 44 yards. O.Zaccheaus returns for 4 yards",
+            "(13:19) 33-J.Williams up the middle to DAL 23 for 6 yards (30-H.Wohler). PENALTY on DAL-89-B.Spann-Ford, "
+            "Offensive Holding, 8 yards, enforced at DAL 17 - No Play.":
+                "J.Williams run for 6 yards. Penalty on DAL: Offensive Holding, no play",
+            "(4:26) (Shotgun) 22-J.Croskey-Merritt left tackle for 48 yards, TOUCHDOWN NULLIFIED by Penalty. "
+            "PENALTY on WAS, Illegal Formation, 5 yards, enforced at SEA 48 - No Play.":
+                "J.Croskey-Merritt run for 48 yards. Penalty on WAS: Illegal Formation, no play",
+            "(2:02) 11-C.Wentz pass deep left to 18-J.Jefferson for 39 yards, TOUCHDOWN. Penalty on GB-90-L.Van Ness, "
+            "Defensive Offside, declined.": "C.Wentz deep pass to J.Jefferson for 39 yards, touchdown",
+            "(5:15) (Shotgun) 16-T.Lawrence pass short left to 12-T.Hunter to JAX 48 for -3 yards (24-M.Starks). "
+            "FUMBLES (24-M.Starks), RECOVERED by BAL-40-T.Buchanan at 50.":
+                "T.Lawrence short pass to T.Hunter for −3 yards. Fumbles, recovered by T.Buchanan",
+            "(1:47) 9-J.Burrow pass deep right to 5-T.Higgins to TB 45 for 33 yards (27-Z.McCollum). Tampa Bay "
+            "challenged the pass completion ruling, and the play was REVERSED. 9-J.Burrow pass incomplete deep right "
+            "to 5-T.Higgins (27-Z.McCollum).": "J.Burrow incomplete deep pass to T.Higgins",
+            "(3:49) 1-C.Ward pass incomplete short right to 5-E.Ayomanor. Tennessee challenged the incomplete pass "
+            "ruling, and the play was Upheld. The ruling on the field stands. (Timeout #1.)":
+                "C.Ward incomplete short pass to E.Ayomanor",
+            "(8:53) 77-B.Jones reported in as eligible. 33-J.Williams left guard for 1 yard, TOUCHDOWN.":
+                "J.Williams run for 1 yard, touchdown",
+        }
+        for desc, expected in cases.items():
+            self.assertEqual(gf.short_play_text(desc), expected)
+        self.assertEqual(gf.short_play_text("(0:04) 9-M.Stafford kneels to LA 34 for -1 yards."),
+                         "M.Stafford kneels for −1 yard")
+        self.assertEqual(gf.fmt_clock("05:12"), "5:12")
+        self.assertEqual(gf.fmt_clock("10:00"), "10:00")
 
     def test_catalog_and_colors(self) -> None:
         cat = gf.game_catalog(sample_game())

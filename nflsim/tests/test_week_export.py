@@ -108,7 +108,10 @@ class DocumentTest(unittest.TestCase):
     def test_one_section_per_game_with_notes_and_separate_player_charts(self):
         from docx import Document
 
-        swings = [("1", "A", "Punt", "−4.1%", "Q1 15:00 · run"), ("2", "B", "Touchdown", "+21.0%", "Q1 9:12 · pass")]
+        swings = [
+            we.SwingRow(1, "A", "#2a78d6", "Punt", "Q1 15:00", "A.Back run for 2 yards", -0.041),
+            we.SwingRow(2, "B", "#eb6834", "Touchdown", "Q1 9:12", "B.Qb deep pass to C.Wr for 40 yards", 0.21),
+        ]
         sections = [
             we.GameSection(f"Game {n}", "2026 Week 13", [("Final", "A 1, B 0"), ("Closing line", "A −3")], [
                 we.ChartImage(we.CHART_WP, PNG), we.ChartImage(we.CHART_QB, PNG, 3.0),
@@ -131,11 +134,27 @@ class DocumentTest(unittest.TestCase):
         self.assertEqual(len(document.tables), 6)
         swing_table = document.tables[1]
         self.assertEqual([c.text for c in swing_table.rows[0].cells], list(we.SWING_HEADERS))
-        self.assertEqual([c.text for c in swing_table.rows[2].cells], list(swings[1]))
+        self.assertEqual([c.text for c in swing_table.rows[2].cells],
+                         ["2", "\u25A0 B", "Touchdown", "Q1 9:12", "B.Qb deep pass to C.Wr for 40 yards", "+21.0%"])
+        # No grid: only bottom rules, and the swing cells are tinted green / red.
+        xml = swing_table._tbl.xml
+        self.assertNotIn("Table Grid", xml)
+        self.assertIn(f'w:fill="{we.swing_fill(0.21)}"', xml)
+        self.assertIn(f'w:fill="{we.swing_fill(-0.041)}"', xml)
         self.assertEqual(len(document.inline_shapes), 6)
         game_two = next(p for p in document.paragraphs if p.text == "Game 2")
         self.assertTrue(game_two.paragraph_format.page_break_before)
         self.assertIn("Closing line: A −3", [p.text for p in document.paragraphs])
+
+    def test_swing_fill(self):
+        self.assertIsNone(we.swing_fill(0.0))
+        self.assertIsNone(we.swing_fill(float("nan")))
+        gain, loss = we.swing_fill(0.3), we.swing_fill(-0.3)
+        self.assertGreater(int(gain[2:4], 16), int(gain[0:2], 16))  # green
+        self.assertGreater(int(loss[0:2], 16), int(loss[2:4], 16))  # red
+        # Bigger swings are darker.
+        self.assertLess(sum(int(we.swing_fill(0.3)[i:i + 2], 16) for i in (0, 2, 4)),
+                        sum(int(we.swing_fill(0.05)[i:i + 2], 16) for i in (0, 2, 4)))
 
     def test_filename(self):
         self.assertEqual(we.document_filename(2026, "REG", 3), "game_report_2026_week03.docx")
