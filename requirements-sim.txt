@@ -2,12 +2,15 @@
 altair
 greenlet==3.2.5
 joblib
+# Game Report Word export: chart images (kaleido 1.x uses Google Chrome; run plotly_get_chrome if missing)
+kaleido
 matplotlib
 modal==1.5.5
 nfl-data-py
 numpy
 pandas
 plotly
+python-docx
 requests
 scikit-learn==1.6.1
 scipy

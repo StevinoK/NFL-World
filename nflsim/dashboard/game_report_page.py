@@ -1,6 +1,7 @@
 """Game report: per-player EPA by outcome for played games, with win-probability and EPA worms and a drive filter.
 
-Reads nflverse play-by-play (and season rosters for positions). Logic lives in game_report.py and game_flow.py.
+Reads nflverse play-by-play (and season rosters for positions). Logic lives in game_report.py and game_flow.py; the
+Word export of a week's games lives in week_export.py.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import pandas as pd
 import streamlit as st
 
 from nflsim import ui
-from nflsim.dashboard import game_flow, game_report
+from nflsim.dashboard import game_flow, game_report, week_export
 
 LEFT_COLOR = "#636EFA"
 RIGHT_COLOR = "#EF553B"
@@ -25,7 +26,9 @@ def current_nfl_season(today: Optional[pd.Timestamp] = None) -> int:
     return today.year if today.month >= 9 else today.year - 1
 
 
-REPORT_PBP_COLUMNS = sorted(set(game_report.PBP_COLUMNS) | set(game_flow.GAME_COLUMNS))
+REPORT_PBP_COLUMNS = sorted(
+    set(game_report.PBP_COLUMNS) | set(game_flow.GAME_COLUMNS) | set(week_export.EXPORT_COLUMNS)
+)
 
 
 @st.cache_data(show_spinner="Loading play-by-play...", ttl=3600)
@@ -62,6 +65,30 @@ def _team_color_tables() -> Tuple[Dict[str, str], Dict[str, str]]:
         primary.setdefault(alias, primary.get(source))
         secondary.setdefault(alias, secondary.get(source))
     return primary, secondary
+
+
+@st.cache_data(show_spinner=False)
+def team_names() -> Dict[str, str]:
+    """{abbreviation: full name}, e.g. "BUF": "Buffalo Bills"; empty if unavailable."""
+    try:
+        desc = nfl.import_team_desc()[["team_abbr", "team_name"]]
+    except Exception:
+        return {}
+    names = dict(zip(desc["team_abbr"], desc["team_name"]))
+    for alias, source in TEAM_DESC_ALIASES.items():
+        names.setdefault(alias, names.get(source))
+    return names
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def load_schedule(season: int) -> pd.DataFrame:
+    """Schedule with closing lines and moneylines; empty if unavailable."""
+    try:
+        schedule = nfl.import_schedules([season])
+    except Exception:
+        return pd.DataFrame(columns=["game_id"])
+    keep = ["game_id", "spread_line", "total_line", "home_moneyline", "away_moneyline", "gameday", "gametime"]
+    return schedule[[c for c in keep if c in schedule.columns]]
 
 
 def matchup_colors(home: str, away: str) -> Dict[str, str]:
@@ -102,6 +129,74 @@ def render_drive_filter(
     if not chosen:
         return selected
     return game_report.select_drives(selected, game_id, chosen)
+
+
+def render_week_export(
+    seasons, segments: pd.DataFrame, box_layout: str, min_plays: int
+) -> None:
+    """Button that writes every game played so far in a chosen week to a Word document."""
+    with st.expander("Download a week's graphics (Word)", expanded=False):
+        st.caption(
+            "One section per game with a title, the final score, the closing line and closing implied win odds, "
+            "and notes boxes above and below the graphics. The QB chart and the RB/WR/TE chart are separate. "
+            "Player charts use the play types, box layout and minimum plays chosen above."
+        )
+        cols = st.columns([1, 2, 3])
+        season = cols[0].selectbox("Season", sorted(seasons, reverse=True), key="export_season")
+        pbp = load_pbp(int(season))
+        weeks = week_export.week_choices(pbp)
+        if not weeks:
+            st.info("No games played yet this season.")
+            return
+        week_key = cols[1].selectbox("Week", list(weeks), key=f"export_week_{season}")
+        _, season_type, week = weeks[week_key]
+        charts = cols[2].multiselect(
+            "Graphics", week_export.CHARTS, default=week_export.CHARTS, key="export_charts",
+        )
+        toggles = st.columns(2)
+        include_st = toggles[0].checkbox(
+            "Include special teams in EPA", value=False, key="export_include_st",
+            help="Adds kickoffs, punts, field goals and extra points to the EPA worm and drive EPA.",
+        )
+        spread = toggles[1].checkbox(
+            "Spread-adjusted win probability", value=False, key="export_vegas_wp",
+            help="Uses nflverse's win probability that also accounts for the closing point spread.",
+        )
+        games = week_export.week_games(pbp, int(season), season_type, week)
+        st.caption(f"{len(games)} game{'s' if len(games) != 1 else ''} played: "
+                   + ", ".join(f"{g.away_team} @ {g.home_team}" for g in games.itertuples()))
+
+        signature = (int(season), week_key, tuple(charts), include_st, spread, box_layout, int(min_plays),
+                     tuple(sorted(segments["kind"].unique())), tuple(games["game_id"]))
+        if st.button("Build Word document", type="primary", disabled=games.empty, key="export_build"):
+            bar = st.progress(0.0, text="Drawing charts...")
+
+            def progress(done: int, total: int, label: str) -> None:
+                bar.progress(done / max(total, 1), text=f"{label} ({min(done + 1, total)}/{total})"
+                             if done < total else label)
+
+            try:
+                data = week_export.build_week_report(
+                    pbp, segments[segments["season"] == int(season)], games, matchup_colors,
+                    schedule=load_schedule(int(season)), team_names=team_names(), charts=charts,
+                    layout=box_layout, min_plays=int(min_plays), spread_adjusted=spread,
+                    include_special_teams=include_st, progress=progress,
+                )
+            except week_export.ImageExportError as error:
+                bar.empty()
+                st.error(str(error))
+                return
+            bar.empty()
+            st.session_state["export_document"] = (signature, data)
+        stored = st.session_state.get("export_document")
+        if stored and stored[0] == signature:
+            st.download_button(
+                "Download Word document", stored[1], key="export_download",
+                file_name=week_export.document_filename(int(season), season_type, week),
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        elif stored:
+            st.caption("Settings changed since the last build: build again to download.")
 
 
 def render_single_game(pbp: pd.DataFrame, segments: pd.DataFrame) -> Optional[pd.DataFrame]:
@@ -204,6 +299,8 @@ def main() -> None:
     if segments.empty:
         st.info("No plays of the selected types.")
         return
+
+    render_week_export(seasons, segments, box_layout, int(min_plays))
 
     if mode == "Single game":
         pbp = pd.concat([load_pbp(int(season)) for season in sorted(seasons)
