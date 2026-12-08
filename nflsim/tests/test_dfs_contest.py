@@ -85,7 +85,7 @@ def brute_force_greedy(candidates, field_scores, field_counts, payouts, entry_fe
         for index in range(len(candidates)):
             profit = portfolio_cash(candidates[chosen + [index]], field_scores, field_counts, cash).sum(axis=0) - entry_fee * (step + 1)
             values.append((portfolio_omega(profit[None, :])[0], profit.mean()) if objective == "omega" else (profit.mean(),))
-        chosen.append(max(range(len(candidates)), key=lambda index: values[index]))
+        chosen.append(max((i for i in range(len(candidates)) if i not in chosen), key=lambda index: values[index]))
     return chosen
 
 
@@ -127,6 +127,8 @@ def test_draft_contests_matches_whole_portfolio_greedy():
                 if len(picks[number]) >= contest.entries:
                     continue
                 for index in range(len(candidates)):
+                    if any(index in p for p in picks):  # a lineup is entered once on the slate
+                        continue
                     trial = [p + [index] if k == number else p for k, p in enumerate(picks)]
                     total = sum(portfolio_cash(candidates[p], c.field_scores, c.field_counts, c.cash_table()).sum(axis=0)
                                 for p, c in zip(trial, contests) if p)

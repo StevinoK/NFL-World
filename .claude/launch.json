@@ -26,6 +26,12 @@
       "port": 8518
     },
     {
+      "name": "dfs-page-test",
+      "runtimeExecutable": "./NFL.venv/Scripts/python.exe",
+      "runtimeArgs": ["-m", "streamlit", "run", "nflsim/dfs/page.py", "--server.port", "8599", "--server.headless", "true", "--server.runOnSave", "true"],
+      "port": 8599
+    },
+    {
       "name": "ridge-explorer",
       "runtimeExecutable": "./NFL.venv/Scripts/python.exe",
       "runtimeArgs": ["-m", "streamlit", "run", "nflsim/ridge/explorer.py", "--server.port", "8519", "--server.headless", "true"],

@@ -516,10 +516,13 @@ def main() -> None:
             contests.append(Contest(field_scores, field.counts, payouts, float(detail["entry_fee"]), len(entry_rows[cid]), label))
         pool = select_candidate_pool(lu_scores_array, int(pool_size))
         columns = pick_columns if holdout else np.arange(lu_scores_array.shape[1])
-        picking = [Contest(contest.field_scores[:, columns], contest.field_counts, contest.payouts, contest.entry_fee,
+        picking = [Contest(contest.field_scores.take(columns), None, contest.payouts, contest.entry_fee,
                            contest.entries, contest.name) for contest in contests]
         with st.spinner(f"Drafting {len(export_df)} entries across {len(contests)} contest(s)..."):
             chosen, _ = draft_contests(lu_scores_array[pool][:, columns], picking, objective=fitted_objective)
+        if sum(map(len, chosen)) < len(export_df):  # a lineup is entered once on the slate
+            st.error(f"Only {sum(map(len, chosen))} distinct lineups for {len(export_df)} entries: raise the candidate pool.")
+            return
         lineup_indices = np.empty(len(export_df), dtype=np.int64)
         contest_labels = np.empty(len(export_df), dtype=object)
         for cid, contest, picks in zip(contest_ids, contests, chosen):
@@ -606,7 +609,7 @@ def main() -> None:
             total = np.zeros(len(columns))
             for cid, contest in zip(contest_ids, contests):
                 ours = lu_scores_array[drafted[entry_rows[cid]]][:, columns]
-                returns = (portfolio_cash(ours, contest.field_scores[:, columns], contest.field_counts, contest.cash_table()).sum(axis=0)
+                returns = (portfolio_cash(ours, contest.field_scores.take(columns), None, contest.cash_table()).sum(axis=0)
                            - contest.entry_fee * contest.entries)
                 total += returns
                 if len(contests) > 1:

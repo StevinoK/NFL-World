@@ -39,15 +39,30 @@ def field_players(prices: pd.DataFrame, projections: pd.Series, favorite_team: s
     return rows[["player_id", "name", "team", "position", "slot", "salary", "projected_points", "favorite"]]
 
 
-def draw_field(model: FieldModel, players: pd.DataFrame, entries: int, rng: np.random.Generator) -> Field:
+@dataclass
+class FieldWeights:
+    """The field model's probability for every lineup it can enter on one slate (or in one world of it)."""
+
+    keys: np.ndarray              # pool player keys
+    lineups: np.ndarray           # (n, 6) indices into `keys`, captain first
+    probabilities: np.ndarray
+
+    def sample(self, entries: int, rng: np.random.Generator) -> Field:
+        counts = rng.multinomial(entries, self.probabilities)
+        drawn = np.flatnonzero(counts)
+        return Field([list(self.keys[self.lineups[index]]) for index in drawn], counts[drawn].astype(np.int64))
+
+
+def field_weights(model: FieldModel, players: pd.DataFrame) -> FieldWeights:
     pool = pool_players(players, model.pool)
     slate = Slate("upcoming", pool)
     slate.lineups = enumerate_lineups(pool)
     slate.features = lineup_features(pool, slate.lineups)
-    counts = model.sample(slate, entries, rng)
-    drawn = np.flatnonzero(counts)
-    keys = pool.player_id.to_numpy()
-    return Field([list(keys[slate.lineups[index]]) for index in drawn], counts[drawn].astype(np.int64))
+    return FieldWeights(pool.player_id.to_numpy(), slate.lineups, model.probabilities(slate))
+
+
+def draw_field(model: FieldModel, players: pd.DataFrame, entries: int, rng: np.random.Generator) -> Field:
+    return field_weights(model, players).sample(entries, rng)
 
 
 def lineup_scores(lineups: list[list[str]], simulations: pd.DataFrame, captain_multiplier: float = 1.5) -> np.ndarray:
@@ -74,20 +89,65 @@ def rounded(scores: np.ndarray) -> np.ndarray:
     return np.round(np.asarray(scores, dtype=np.float64), 2).astype(np.float32)
 
 
-class Standings:
-    """Sorted competitor scores per simulation, for placing a lineup and splitting ties."""
+@dataclass
+class FieldScores:
+    """A contest's field scored in every simulation: for each block of simulations (`cols`, indices into the
+    simulations), the distinct lineups' scores there and how many entries play each. With worlds (worlds.py) each
+    world's simulations are a block with that world's own field; every block holds the same number of entries."""
 
-    def __init__(self, scores: np.ndarray, counts: np.ndarray, cash: np.ndarray):
-        scores = rounded(scores)
-        rows, columns = scores.shape
-        self.sorted = np.empty((rows, columns), dtype=np.float32)
-        self.below = np.zeros((rows + 1, columns), dtype=np.int32)  # [k]: entries in the k lowest-scoring rows
-        counts = np.asarray(counts, dtype=np.int32)
-        for column in range(columns):  # One simulation at a time keeps memory to the two arrays above.
-            order = np.argsort(scores[:, column], kind="stable")
-            self.sorted[:, column] = scores[order, column]
-            np.cumsum(counts[order], out=self.below[1:, column])
-        self.total = int(counts.sum())
+    blocks: list                  # (cols, scores (lineups, len(cols)), counts (lineups,))
+    n_sims: int
+
+    @classmethod
+    def single(cls, scores: np.ndarray, counts: np.ndarray) -> "FieldScores":
+        scores = np.asarray(scores)
+        return cls([(np.arange(scores.shape[1]), scores, np.asarray(counts))], scores.shape[1])
+
+    @property
+    def total(self) -> int:
+        return int(self.blocks[0][2].sum())
+
+    def take(self, sims: np.ndarray) -> "FieldScores":
+        """The field in simulations `sims`, in that order."""
+        where = np.full(self.n_sims, -1, np.int64)
+        where[sims] = np.arange(len(sims))
+        out = []
+        for cols, scores, counts in self.blocks:
+            new = where[cols]
+            on = new >= 0
+            if on.any():
+                out.append((new[on], scores[:, on], counts))
+        return FieldScores(out, len(sims))
+
+    def threshold(self, place: int) -> np.ndarray:
+        """Per simulation, the score of the entry at `place` (1 = winner)."""
+        T = np.empty(self.n_sims)
+        for cols, scores, counts in self.blocks:
+            for j, s in enumerate(cols):
+                order = np.argsort(-scores[:, j])
+                T[s] = scores[order[min(np.searchsorted(np.cumsum(counts[order]), place), len(order) - 1)], j]
+        return T
+
+
+def as_field(scores, counts=None) -> FieldScores:
+    return scores if isinstance(scores, FieldScores) else FieldScores.single(scores, counts)
+
+
+class Standings:
+    """Sorted competitor scores per simulation, for placing a lineup and splitting ties. `scores`: a FieldScores, or
+    one (lineups, simulations) array with `counts`."""
+
+    def __init__(self, scores, counts: np.ndarray | None, cash: np.ndarray):
+        field = as_field(scores, counts)
+        self.sorted: list = [None] * field.n_sims  # per simulation: scores ascending
+        self.below: list = [None] * field.n_sims   # [k]: entries in the k lowest-scoring rows
+        for cols, block, block_counts in field.blocks:
+            block, block_counts = rounded(block), np.asarray(block_counts, np.int32)
+            for j, column in enumerate(cols):
+                order = np.argsort(block[:, j], kind="stable")
+                self.sorted[column] = block[order, j]
+                self.below[column] = np.concatenate([[0], np.cumsum(block_counts[order])]).astype(np.int32)
+        self.total = field.total
         self.cumulative_cash = np.concatenate([[0.0], np.cumsum(cash[1:])])  # cash for places 1..k
         self.places = len(cash) - 2
 
@@ -97,12 +157,12 @@ class Standings:
         scores = rounded(np.atleast_2d(scores))
         result = np.empty(scores.shape)
         for column in range(scores.shape[1]):
-            sorted_column = self.sorted[:, column]
+            sorted_column, below = self.sorted[column], self.below[column]
             values = scores[:, column]
             low = np.searchsorted(sorted_column, values, side="left")
             high = np.searchsorted(sorted_column, values, side="right")
-            above = self.total - self.below[high, column]
-            tied = self.below[high, column] - self.below[low, column]
+            above = self.total - below[high]
+            tied = below[high] - below[low]
             if extra_above is not None:
                 above = above + extra_above[:, column]
                 tied = tied + extra_tied[:, column]
@@ -122,6 +182,46 @@ def portfolio_omega(profit: np.ndarray) -> np.ndarray:
     return np.where(losses > 0, gains / safe, np.where(gains > 0, np.inf, 0.0))
 
 
+def shortfall(profit: np.ndarray, slates: int = 1, bins: int | None = None, chunk: int = 32) -> np.ndarray:
+    """E[max(-S, 0)] per row, S the sum of `slates` independent slates each drawn from the row's per-simulation
+    profit. Exact up to binning: a slate's profit is cut at (slates - 1) times the worst loss, which leaves S's
+    negative part unchanged (one slate that high already makes S positive), spread over two neighbouring bins so
+    each slate keeps its mean, and the sum's distribution is that histogram's `slates`-fold convolution by FFT.
+    From the NBA repo (nbasim/dfs/contest.py)."""
+    P = np.atleast_2d(np.asarray(profit, float))
+    if slates <= 1:
+        return np.maximum(-P, 0.0).mean(axis=1)
+    L = max(float(-P.min()), 1e-9)
+    bins = bins or max(8, min(32, 640 // slates))
+    d = L / bins
+    width = slates * bins                                  # one slate's support in bins: -L .. (slates - 1) L
+    Q = (np.clip(P, -L, (slates - 1) * L) + L) / d
+    lo = np.minimum(np.floor(Q).astype(np.int64), width - 1)
+    fr = Q - lo
+    zero = slates * bins                                   # bin of S = 0 in the sum
+    nfft = 1 << int(np.ceil(np.log2(slates * width + 1)))
+    loss = (zero - np.arange(zero)) * d
+    out = np.empty(len(P))
+    for s in range(0, len(P), chunk):
+        q, f = lo[s:s + chunk], fr[s:s + chunk]
+        r, m = q.shape
+        idx = (np.arange(r)[:, None] * (width + 1) + q).ravel()
+        h = (np.bincount(idx, (1 - f).ravel(), r * (width + 1))
+             + np.bincount(idx + 1, f.ravel(), r * (width + 1))).reshape(r, width + 1) / m
+        pmf = np.fft.irfft(np.fft.rfft(h, nfft, axis=1) ** slates, nfft, axis=1)[:, :zero]
+        out[s:s + chunk] = np.clip(pmf, 0.0, None) @ loss
+    return out
+
+
+def omega_over(profit: np.ndarray, slates: int = 1) -> np.ndarray:
+    """Omega at zero of the total profit over `slates` independent slates like this one: gains over losses of the
+    sum, = 1 + E[S] / E[max(-S, 0)] since E[S] = E[S+] - E[S-]. slates = 1 is portfolio_omega."""
+    P = np.atleast_2d(np.asarray(profit, float))
+    mu = P.mean(axis=1)
+    sf = shortfall(P, slates)
+    return np.where(sf > 0, 1 + slates * mu / np.where(sf > 0, sf, 1.0), np.where(mu > 0, np.inf, 0.0))
+
+
 OBJECTIVES = ("omega", "cash")
 
 
@@ -130,15 +230,19 @@ class Contest:
     """One contest we enter: its drawn field (scores per simulation and entries per distinct lineup), payout table,
     entry fee and how many entries we put in it."""
 
-    field_scores: np.ndarray
-    field_counts: np.ndarray
+    field_scores: object          # a FieldScores, or (distinct field lineups, simulations) scores
+    field_counts: np.ndarray | None     # entries per distinct field lineup (None with a FieldScores)
     payouts: pd.DataFrame
     entry_fee: float
     entries: int
     name: str = ""
 
+    def __post_init__(self):
+        self.field_scores = as_field(self.field_scores, self.field_counts)
+        self.field_counts = None
+
     def cash_table(self) -> np.ndarray:
-        return payout_by_place(self.payouts, int(self.field_counts.sum()) + self.entries)
+        return payout_by_place(self.payouts, self.field_scores.total + self.entries)
 
 
 class _ContestDraft:
@@ -146,7 +250,7 @@ class _ContestDraft:
 
     def __init__(self, candidates: np.ndarray, contest: Contest, shortlist: int):
         self.contest = contest
-        self.standings = Standings(contest.field_scores, contest.field_counts, contest.cash_table())
+        self.standings = Standings(contest.field_scores, None, contest.cash_table())
         single = self.standings.cash(candidates).mean(axis=1)
         self.rows = np.argsort(-single)[:shortlist]
         self.pool = rounded(candidates[self.rows])
@@ -187,7 +291,8 @@ class _ContestDraft:
 
 
 def draft_contests(candidates: np.ndarray, contests: list[Contest], objective: str = "omega",
-                   shortlist: int = 2_000) -> tuple[list[list[int]], list[np.ndarray]]:
+                   shortlist: int = 2_000, slates: int = 1, screen: int = 100, lineups: np.ndarray | None = None,
+                   max_exposure: float | None = None) -> tuple[list[list[int]], list[np.ndarray]]:
     """Fill our entries in every contest at once, greedily adding the (lineup, contest) pair that most improves the
     whole portfolio's profit per simulation.
 
@@ -196,10 +301,21 @@ def draft_contests(candidates: np.ndarray, contests: list[Contest], objective: s
     against each other; across contests they don't. `objective` "omega" maximizes the portfolio's Omega ratio
     (gains over losses at zero profit), with expected profit breaking ties, including the case where nothing ever
     profits; "cash" maximizes expected profit. Each contest's shortlist is its `shortlist` best candidates on their
-    own. Returns, per contest, the chosen candidate indices and their per-entry, per-simulation profit."""
+    own. `slates` > 1 (omega only): Omega of the total over that many independent slates like this one (omega_over),
+    scored exactly on the `screen` best rows by mean and by mean over sd, as on the NBA page. No candidate row is
+    entered twice anywhere on the slate, in one contest or across them (rows must be distinct lineups), so with fewer
+    candidates than entries some entries stay empty. `max_exposure` (with `lineups`, each candidate's player indices):
+    a contest takes no lineup that would put one player in more than that share of its entries (at least one).
+    Returns, per contest, the chosen candidate indices and their per-entry, per-simulation profit."""
     if objective not in OBJECTIVES:
         raise ValueError(f"objective must be one of {OBJECTIVES}")
+    capped = max_exposure is not None and lineups is not None
     states = [_ContestDraft(candidates, contest, shortlist) for contest in contests]
+    if capped:
+        lineups = np.asarray(lineups)
+        uses = [np.zeros(int(lineups.max()) + 1, np.int64) for _ in states]
+        limit = [max(1, int(np.floor(max_exposure * contest.entries + 1e-9))) for contest in contests]
+    used = np.zeros(len(candidates), bool)  # entered somewhere already: never again on this slate
     fees = 0.0
     for _ in range(sum(contest.entries for contest in contests)):
         everything = sum(state.total for state in states)
@@ -209,20 +325,39 @@ def draft_contests(candidates: np.ndarray, contests: list[Contest], objective: s
                 continue
             profit = everything[None, :] - state.total[None, :] + state.with_candidate - (fees + state.contest.entry_fee)
             expected = profit.mean(axis=1)
-            if objective == "omega":
-                omega = portfolio_omega(profit)
+            ok = ~used[state.rows]
+            if capped:
+                ok &= (uses[number][lineups[state.rows]] < limit[number]).all(axis=1)
+            if not ok.any():
+                continue
+            if objective == "omega" and slates > 1:
+                omega = np.full(len(expected), -np.inf)
+                available = np.flatnonzero(ok)
+                sharpe = expected[available] / np.maximum(profit[available].std(axis=1), 1e-9)
+                keep = np.union1d(available[np.argsort(-expected[available])[:screen]],
+                                  available[np.argsort(-sharpe)[:screen]])
+                omega[keep] = omega_over(profit[keep], slates)
+                row = int(np.lexsort((-np.arange(len(expected)), expected, omega))[-1])
+                value = (float(omega[row]), float(expected[row]))
+            elif objective == "omega":
+                omega, expected = np.where(ok, portfolio_omega(profit), -np.inf), np.where(ok, expected, -np.inf)
                 row = int(np.lexsort((-np.arange(len(expected)), expected, omega))[-1])
                 value = (float(omega[row]), float(expected[row]))
             else:
-                row = int(np.argmax(expected))
+                row = int(np.argmax(np.where(ok, expected, -np.inf)))
                 value = (float(expected[row]),)
             if best is None or value > best[0]:
                 best = (value, number, row)
+        if best is None:  # the cap or no unused lineups left: fewer entries
+            break
         _, number, row = best
         states[number].add(row)
+        used[states[number].rows[row]] = True
+        if capped:
+            uses[number][lineups[states[number].rows[row]]] += 1
         fees += states[number].contest.entry_fee
     chosen = [[int(state.rows[index]) for index in state.picked] for state in states]
-    profits = [portfolio_cash(candidates[picks], contest.field_scores, contest.field_counts, contest.cash_table()) - contest.entry_fee
+    profits = [portfolio_cash(candidates[picks], contest.field_scores, None, contest.cash_table()) - contest.entry_fee
                if picks else np.zeros((0, candidates.shape[1])) for picks, contest in zip(chosen, contests)]
     return chosen, profits
 

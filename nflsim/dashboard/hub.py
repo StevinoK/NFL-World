@@ -29,7 +29,8 @@ PAGES = {
         st.Page(DASHBOARD / "game_report_page.py", title="Game Report", url_path="game-report"),
     ],
     "Tools": [
-        st.Page(REPO / "nflsim/dfs/dashboard.py", title="DFS Optimizer", url_path="dfs"),
+        st.Page(REPO / "nflsim/dfs/page.py", title="DFS Optimizer", url_path="dfs"),
+        st.Page(REPO / "nflsim/dfs/dashboard.py", title="DFS from CSV files", url_path="dfs-files"),
         st.Page(REPO / "nflsim/ridge/explorer.py", title="Ridge Graph Builder", url_path="ridge"),
         st.Page(REPO / "player_value/explorer.py", title="Player Estimates", url_path="players"),
     ],
