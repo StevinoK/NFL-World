@@ -11,8 +11,8 @@ import nfl_data_py as nfl
 import pandas as pd
 import streamlit as st
 
-from nflsim import ui
-from nflsim.dashboard import game_flow, game_report
+from nflsim import schedules, ui
+from nflsim.dashboard import game_flow, game_report, weekly_copy
 
 LEFT_COLOR = "#636EFA"
 RIGHT_COLOR = "#EF553B"
@@ -110,6 +110,51 @@ def render_drive_filter(
     return game_report.select_drives(selected, game_id, chosen)
 
 
+def render_drive_table(drives: pd.DataFrame) -> None:
+    table = game_flow.drive_table(drives)
+    signed = lambda value: "" if pd.isna(value) else f"{value:+.2f}"
+    st.dataframe(
+        ui.styled_frame(
+            table,
+            {"EPA": signed, "EPA/play": signed, "Play EPA": signed, "Success": ui.percent},
+            {"EPA": (0.0, 4.0), "EPA/play": (0.0, 0.5), "Play EPA": (0.0, 3.0)},
+        ),
+        use_container_width=True,
+        height=35 * (len(table) + 1) + 3,
+        column_config={
+            "Drive": st.column_config.NumberColumn("#", width=40),
+            "Team": st.column_config.TextColumn(width=55),
+            "Start": st.column_config.TextColumn(width=75, help="Quarter and game clock when the drive began."),
+            "From": st.column_config.TextColumn(width=70, help="Starting field position."),
+            "Plays": st.column_config.NumberColumn(width=50),
+            "Yards": st.column_config.NumberColumn(width=55),
+            "1st downs": st.column_config.NumberColumn(width=70),
+            "Time": st.column_config.TextColumn(width=55, help="Time of possession."),
+            "Result": st.column_config.TextColumn(width=75),
+            "Success": st.column_config.TextColumn(width=70, help="Share of plays nflverse counts as successful."),
+            "Biggest play": st.column_config.TextColumn(width="large", help="The drive's play with the largest EPA swing, either way."),
+            "Play EPA": st.column_config.TextColumn(width=75, help="EPA of the biggest play."),
+        },
+    )
+
+
+def render_player_charts(selected: pd.DataFrame, group_by: str, box_layout: str, sort_by: str, shade_qb: bool) -> None:
+    """QBs and everyone else in separate charts, so passing EPA doesn't set the scale for the receivers and backs."""
+    others = [p for p in game_report.POSITION_GROUPS if p != "QB"]
+    groups = [("QB", "Quarterbacks", game_report.filter_positions(selected, group_by, ["QB"])),
+              ("players", "Other players", game_report.filter_positions(selected, group_by, others))]
+    for key, name, part in groups:
+        if part.empty:
+            continue
+        bars = len(game_report.category_table(part, group_by, sort_by))
+        fig = game_report.build_epa_figure(part, group_by, title=f"{name}: EPA by outcome", layout=box_layout,
+                                           sort_by=sort_by, shade_by_qb=shade_qb, height=520 if key == "QB" else 620)
+        # Streamlit's chart theme drops plotly fill patterns, which hides the touchdown boxes.
+        # On phones, keep about 40 px per bar (room for the two-line player labels) and let the chart scroll sideways.
+        ui.phone_scroll(f"report_player_chart_{key}", 40 * bars + 110).plotly_chart(fig, use_container_width=True, theme=None)
+        ui.image_actions(fig, f"{name.lower()} EPA by outcome", width=max(ui.ARTICLE_WIDTH, 40 * bars + 110))
+
+
 def render_single_game(pbp: pd.DataFrame, segments: pd.DataFrame) -> Optional[pd.DataFrame]:
     """Win-probability and EPA worms plus drive summary; returns the game's player segments."""
     catalog = game_flow.game_catalog(pbp)
@@ -124,17 +169,12 @@ def render_single_game(pbp: pd.DataFrame, segments: pd.DataFrame) -> Optional[pd
     home, away = plays["home_team"].iloc[0], plays["away_team"].iloc[0]
     colors = matchup_colors(home, away)
 
-    toggles = st.columns(2)
-    include_st = toggles[0].checkbox(
+    include_st = st.checkbox(
         "Include special teams in EPA", value=False, key="report_include_st",
-        help="Adds kickoffs, punts, field goals and extra points to the EPA worm and drive EPA.",
-    )
-    spread = toggles[1].checkbox(
-        "Spread-adjusted win probability", value=False, key="report_vegas_wp",
-        help="Uses nflverse's win probability that also accounts for the closing point spread.",
+        help="Adds kickoffs, punts, field goals and extra points to the EPA worm, drive EPA and biggest plays.",
     )
     left, right = st.columns(2)
-    wp_fig = game_flow.build_wp_figure(plays, colors[home], colors[away], spread_adjusted=spread)
+    wp_fig = game_flow.build_wp_figure(plays, colors[home], colors[away])
     left.plotly_chart(wp_fig, use_container_width=True, theme=None)
     ui.image_actions(wp_fig, f"{game_name} win probability", container=left)
     worm_fig = game_flow.build_epa_worm(plays, colors, include_special_teams=include_st)
@@ -166,11 +206,50 @@ def render_single_game(pbp: pd.DataFrame, segments: pd.DataFrame) -> Optional[pd
         # Wide enough that each drive keeps its team and result label.
         ui.image_actions(drive_fig, f"{game_name} EPA per drive", width=max(ui.ARTICLE_WIDTH, 44 * len(drives) + 110))
     with st.expander("Drive table", expanded=False):
-        st.dataframe(game_flow.drive_table(drives), use_container_width=True)
+        render_drive_table(drives)
 
     st.subheader("Player EPA")
     selected = segments[segments["game_id"] == game_id]
     return render_drive_filter(selected, game_id, drives, event, filtered=filtered)
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def load_schedule(season: int) -> pd.DataFrame:
+    return schedules.import_schedules([season])
+
+
+def default_copy_week(schedule: pd.DataFrame) -> int:
+    """The latest week with a final score, or the first week when none is played yet."""
+    played = schedule.dropna(subset=["home_score", "away_score"]) if {"home_score", "away_score"} <= set(schedule.columns) else schedule.iloc[0:0]
+    return int(played["week"].max()) if len(played) else int(schedule["week"].min())
+
+
+def render_weekly_copy(latest: int) -> None:
+    """Season and week pickers with a download button for that week's Word file to write under."""
+    columns = st.columns([2, 2, 3], vertical_alignment="bottom")
+    season = columns[0].selectbox("Weekly copy season", list(range(latest, 1998, -1)), key="report_copy_season")
+    try:
+        schedule = load_schedule(int(season))
+    except Exception as error:
+        columns[2].warning(f"Could not load the {season} schedule: {error}")
+        return
+    weeks = sorted(schedule["week"].dropna().astype(int).unique())
+    if not weeks:
+        return
+    week = columns[1].selectbox(
+        "Week", weeks, index=weeks.index(default_copy_week(schedule)), key=f"report_copy_week_{season}",
+        format_func=lambda number: f"Week {number}",
+    )
+    games = schedule[schedule["week"] == week]
+    columns[2].download_button(
+        "Weekly copy (.docx)",
+        weekly_copy.build_docx(weekly_copy.game_rows(games), f"Week {week} game report", f"{season} season, {len(games)} games"),
+        file_name=f"{season}-week{week}-copy.docx",
+        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        key="report_weekly_copy",
+        help="A Word file with one section per game that week: Game, Time, Closing Line and Imp Win % "
+             "(from the moneylines, margin removed), the final score once played, and blank space to write under.",
+    )
 
 
 def main() -> None:
@@ -185,6 +264,7 @@ def main() -> None:
         "Passes or Targets is excluded."
     )
     latest = current_nfl_season()
+    render_weekly_copy(latest)
     controls = st.columns([2, 2, 2])
     seasons = controls[0].multiselect(
         "Seasons", list(range(latest, 1998, -1)), default=[latest], key="report_seasons"
@@ -320,12 +400,7 @@ def main() -> None:
         return
     table = game_report.category_table(selected, group_by, sort_by)
 
-    fig = game_report.build_epa_figure(selected, group_by, layout=box_layout, sort_by=sort_by,
-                                       shade_by_qb=shade_qb)
-    # Streamlit's chart theme drops plotly fill patterns, which hides the touchdown boxes.
-    # On phones, keep about 40 px per bar (room for the two-line player labels) and let the chart scroll sideways.
-    ui.phone_scroll("report_player_chart", 40 * len(table) + 110).plotly_chart(fig, use_container_width=True, theme=None)
-    ui.image_actions(fig, "player EPA by outcome", width=max(ui.ARTICLE_WIDTH, 40 * len(table) + 110))
+    render_player_charts(selected, group_by, box_layout, sort_by, shade_qb)
     with st.expander("Table view", expanded=False):
         st.dataframe(table, use_container_width=True)
 

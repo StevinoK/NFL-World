@@ -11,14 +11,15 @@ Definitions:
   plays. Special-teams plays (kickoffs, punts, field goals, extra points and
   penalties on them) count only when ``include_special_teams`` is set. EPA is
   credited to ``posteam`` either way, as nflverse does.
-* Win probability is nflverse's pre-snap ``home_wp`` (or ``vegas_home_wp``, which
-  also uses the closing spread); the worm ends at the final result.
+* Win probability shows nflverse's pre-snap ``home_wp`` (neutral) and ``vegas_home_wp``
+  (also uses the closing spread) together; both end at the final result.
 * Drives use nflverse ``fixed_drive``; drive EPA is the sum of EPA on the drive's
   counted plays.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Dict, Iterable, List, Optional, Sequence
 
 import numpy as np
@@ -126,6 +127,13 @@ def drive_summary(plays: pd.DataFrame, include_special_teams: bool = False) -> p
     epa = counted.groupby("fixed_drive")["epa"].agg(["sum", "size"])
     drives = agg.join(epa).rename(columns={"sum": "epa", "size": "epa_plays"})
     drives["epa"] = drives["epa"].fillna(0.0)
+    if len(counted):
+        biggest = counted.loc[counted["epa"].abs().groupby(counted["fixed_drive"]).idxmax()].set_index("fixed_drive")
+        drives["big_play"] = pd.Series(
+            [short_play(r.desc, r.touchdown, r.interception, r.fumble_lost) for r in biggest.itertuples()], index=biggest.index)
+        drives["big_play_epa"] = biggest["epa"]
+    else:
+        drives["big_play"], drives["big_play_epa"] = None, np.nan
     drives["epa_plays"] = drives["epa_plays"].fillna(0).astype(int)
     drives["epa_per_play"] = drives["epa"] / drives["epa_plays"].where(drives["epa_plays"] > 0)
     drives["qtr"] = first["qtr"].astype(int)
@@ -188,17 +196,72 @@ def drive_at_x(drives: pd.DataFrame, xs: Iterable[float]) -> List[int]:
 
 
 def drive_table(drives: pd.DataFrame) -> pd.DataFrame:
-    """Display version of ``drive_summary``."""
-    table = drives[[
-        "seq", "team", "qtr", "clock", "start", "plays", "yards", "first_downs", "top",
-        "result", "epa", "epa_per_play", "success_rate",
-    ]].rename(columns={
-        "seq": "Drive", "team": "Team", "qtr": "Q", "clock": "Clock", "start": "Start",
-        "plays": "Plays", "yards": "Yards", "first_downs": "1st downs", "top": "TOP",
-        "result": "Result", "epa": "EPA", "epa_per_play": "EPA/play", "success_rate": "Success",
+    """Display version of ``drive_summary``, one row per drive numbered as in the drive chart."""
+    table = pd.DataFrame({
+        "Team": drives["team"],
+        "Start": [f"Q{q} {_clock(c)}" for q, c in zip(drives["qtr"], drives["clock"])],
+        "From": drives["start"].fillna(""),
+        "Plays": pd.to_numeric(drives["plays"], errors="coerce").astype("Int64"),
+        "Yards": drives["yards"].astype(int),
+        "1st downs": pd.to_numeric(drives["first_downs"], errors="coerce").astype("Int64"),
+        "Time": drives["top"].fillna(""),
+        "Result": drives["result_short"].replace("", "\u2014"),
+        "Biggest play": drives["big_play"].fillna("") if "big_play" in drives else "",
+        "Play EPA": drives["big_play_epa"].astype(float) if "big_play_epa" in drives else np.nan,
+        "EPA": drives["epa"].astype(float),
+        "EPA/play": drives["epa_per_play"].astype(float),
+        "Success": drives["success_rate"].astype(float),
     })
-    table["Yards"] = table["Yards"].astype(int)
-    return table.set_index("Drive").round({"EPA": 2, "EPA/play": 2, "Success": 2})
+    table.index = pd.Index(drives["seq"].astype(int), name="Drive")
+    return table
+
+
+def _clock(value) -> str:
+    """'05:10' -> '5:10', '00:45' -> '0:45'."""
+    text = str(value) if isinstance(value, str) else ""
+    return text[1:] if len(text) == 5 and text.startswith("0") else text
+
+
+# Trimmed from nflverse play text: clock, formation, jersey numbers, tacklers, field position and
+# direction, so a play reads like "C.Ward pass to C.Tate for 83 yards".
+_CLOCK_RE = re.compile(r"^\s*\(\s*\d*:\d\d\)\s*")
+_FORMATION_RE = re.compile(r"^\((?:No Huddle|Shotgun|Pistol|Punt formation|Field Goal formation|Run formation|Pass formation|"
+                           r"No Huddle, Shotgun|No Huddle, Pistol)[^)]*\)\s*", re.IGNORECASE)
+_JERSEY_RE = re.compile(r"(?<![\w.])(?:[A-Z]{2,3}-)?\d{1,2}-(?=[A-Z])")
+_BRACKETS_RE = re.compile(r"\s*(?:\([^()]*\)|\[[^\]]*\])")
+_SPOT_RE = re.compile(r"\s+(?:to|at|ran ob at|pushed ob at) (?:[A-Z]{2,3} )?\d{1,2}(?=\s+for\b|\.|,|$)")
+_PASS_DIR_RE = re.compile(r"\bpass(?: incomplete)? (?:short|deep) (?:left|right|middle)")
+_RUN_DIR_RE = re.compile(r"\s(?:left|right) (?:end|tackle|guard)\b|\sup the middle\b")
+_SENTENCE_RE = re.compile(r"(?<=[A-Za-z0-9)])\.\s+(?=[A-Z(])")
+# A reversed review: the play that counts is described after it.
+_REVERSED_RE = re.compile(r"^.*\b(?:REVERSED|overturned)\.\s*", re.IGNORECASE)
+PLAY_TEXT_WIDTH = 60
+
+
+def short_play(desc: object, touchdown=0, interception=0, fumble_lost=0, width: int = PLAY_TEXT_WIDTH) -> str:
+    """One readable line for a play: its first sentence trimmed, cut at a word, with TD/INT/fumble tags."""
+    text = str(desc) if isinstance(desc, str) else ""
+    text = _REVERSED_RE.sub("", text)
+    text = _CLOCK_RE.sub("", text)
+    text = _FORMATION_RE.sub("", text)
+    text = _JERSEY_RE.sub("", text)
+    text = _BRACKETS_RE.sub("", text)
+    text = _SENTENCE_RE.split(text, maxsplit=1)[0]
+    text = _PASS_DIR_RE.sub(lambda m: "pass incomplete" if "incomplete" in m.group(0) else "pass", text)
+    text = _RUN_DIR_RE.sub(lambda m: "" if text[: m.start()].endswith("scrambles") else " run", text)
+    text = _SPOT_RE.sub("", text)
+    text = re.sub(r",?\s*TOUCHDOWN\.?", "", text)
+    text = re.sub(r",\s*(?:Center|Holder)-.*$", "", text)
+    text = re.sub(r"\s+", " ", text).strip(" .,")
+    tags = [tag for flag, tag in ((interception, "INT"), (fumble_lost, "Fumble lost"), (touchdown, "TD")) if flag == 1]
+    if interception == 1:
+        text = re.sub(r"\s*INTERCEPTED by.*$", "", text)
+    tail = " \u00b7 " + ", ".join(tags) if tags else ""
+    room = width - len(tail)
+    if len(text) > room:
+        cut = text[: room - 1].rsplit(" ", 1)[0].rstrip(" ,;")
+        text = cut + "\u2026"
+    return text + tail
 
 
 # -------------------------------------------------------------------------- figures
@@ -228,23 +291,25 @@ def build_wp_figure(
     plays: pd.DataFrame,
     home_color: str,
     away_color: str,
-    spread_adjusted: bool = False,
     height: int = 340,
 ) -> go.Figure:
-    """Home win probability over game time, filled toward whichever team leads."""
+    """Home win probability over game time: the neutral model (filled toward whichever team leads)
+    and the spread-adjusted one, which starts from the closing line, as a dashed line."""
     home, away = plays["home_team"].iloc[0], plays["away_team"].iloc[0]
-    column = "vegas_home_wp" if spread_adjusted else "home_wp"
-    wp_plays = plays[plays[column].notna()]
-    x = wp_plays["elapsed"].to_numpy(dtype=float)
-    wp = wp_plays[column].to_numpy(dtype=float)
-    hover = _hover_text(wp_plays)
     final_home = plays["total_home_score"].iloc[-1]
     final_away = plays["total_away_score"].iloc[-1]
     end = float(plays["elapsed"].max())
     final_wp = 1.0 if final_home > final_away else 0.0 if final_home < final_away else 0.5
-    x = np.append(x, end)
-    wp = np.append(wp, final_wp)
-    hover.append(f"Final: {away} {int(final_away)} – {home} {int(final_home)}")
+    final_text = f"Final: {away} {int(final_away)} – {home} {int(final_home)}"
+
+    def series(column: str):
+        rows = plays[plays[column].notna()] if column in plays else plays.iloc[0:0]
+        x = np.append(rows["elapsed"].to_numpy(dtype=float), end)
+        wp = np.append(rows[column].to_numpy(dtype=float) if len(rows) else [], final_wp)
+        return x, wp, _hover_text(rows) + [final_text]
+
+    x, wp, hover = series("home_wp")
+    vx, vwp, vhover = series("vegas_home_wp")
 
     fig = go.Figure()
     for team, color, clipped in (
@@ -257,16 +322,22 @@ def build_wp_figure(
             x=x, y=clipped, mode="lines", line=dict(width=0, shape="hv"), fill="tonexty",
             fillcolor=_with_alpha(color, 0.28), hoverinfo="skip", name=f"{team} ahead", showlegend=False,
         ))
+    if len(vx) > 1:
+        fig.add_trace(go.Scatter(
+            x=vx, y=vwp, mode="lines", line=dict(color="#1f5fae", width=1.6, dash="dot", shape="hv"), name="Spread-adjusted",
+            text=vhover, hovertemplate=f"Spread-adjusted: {home} win %{{y:.0%}}<br>%{{text}}<extra></extra>",
+        ))
     fig.add_trace(go.Scatter(
-        x=x, y=wp, mode="lines", line=dict(color="#3d3d3a", width=2, shape="hv"), name=f"{home} win %",
-        text=hover, hovertemplate=f"{home} win %{{y:.0%}}<br>%{{text}}<extra></extra>", showlegend=False,
+        x=x, y=wp, mode="lines", line=dict(color="#3d3d3a", width=2, shape="hv"), name="Neutral",
+        text=hover, hovertemplate=f"Neutral: {home} win %{{y:.0%}}<br>%{{text}}<extra></extra>",
     ))
     fig.add_hline(y=0.5, line=dict(color="rgba(128,128,128,0.6)", width=1))
     _quarter_axis(fig, end)
     fig.update_layout(
-        title=f"Win probability{' (spread-adjusted)' if spread_adjusted else ''}",
+        title="Win probability",
         height=height, margin=dict(t=50, b=30, l=60, r=60), hovermode="closest",
         plot_bgcolor="rgba(0,0,0,0)",
+        legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="right", x=1, font=dict(size=11)),
         yaxis=dict(range=[0, 1], tickvals=[0, 0.25, 0.5, 0.75, 1],
                    ticktext=[f"{away} 100%", f"{away} 75%", "50%", f"{home} 75%", f"{home} 100%"],
                    gridcolor="rgba(128,128,128,0.15)", zeroline=False),

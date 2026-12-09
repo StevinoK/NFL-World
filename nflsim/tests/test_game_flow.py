@@ -75,6 +75,35 @@ class GameFlowTest(unittest.TestCase):
         self.assertIn("2. HOM Q2 05:10 · TD · +2.4 EPA", drives["label"].tolist())
         table = gf.drive_table(drives)
         self.assertEqual(list(table.index), [1, 2, 3])
+        self.assertIn("Biggest play", table.columns)
+        biggest = drives.set_index("seq")["big_play_epa"]
+        for seq, drive in drives.set_index("seq").iterrows():
+            counted = gf.counted_plays(self.plays)
+            in_drive = counted[counted["fixed_drive"] == drive["drive"]]["epa"]
+            self.assertAlmostEqual(abs(biggest[seq]), in_drive.abs().max())
+
+    def test_short_play(self) -> None:
+        self.assertEqual(
+            gf.short_play("(14:54) (Shotgun) 1-C.Ward pass short right to 14-C.Tate for 83 yards, TOUCHDOWN.", touchdown=1),
+            "C.Ward pass to C.Tate for 83 yards · TD")
+        self.assertEqual(
+            gf.short_play("(8:50) 8-M.Mariota sacked at WAS 49 for -5 yards (11-J.Johnson). FUMBLES (11-J.Johnson), "
+                          "RECOVERED by TEN-23-K.Winston at WAS 45.", fumble_lost=1),
+            "M.Mariota sacked for -5 yards · Fumble lost")
+        self.assertEqual(
+            gf.short_play("(13:08) (Shotgun) 16-T.DeVito pass short middle to 82-E.Raridon for 61 yards, TOUCHDOWN. The Replay "
+                          "Official reviewed the runner broke the plane ruling, and the play was REVERSED. (Shotgun) 16-T.DeVito "
+                          "pass short middle to 82-E.Raridon to BUF 1 for 60 yards (47-C.Benford)."),
+            "T.DeVito pass to E.Raridon for 60 yards")
+        self.assertEqual(gf.short_play("(5:00) 1-A.Bb pass short left to 2-C.Dd for 5 yards, TOUCHDOWN. The Replay Official "
+                                       "reviewed the pass completion ruling, and the play was Upheld.", touchdown=1),
+                         "A.Bb pass to C.Dd for 5 yards · TD")
+        self.assertEqual(gf.short_play("(3:12) 22-D.Henry right tackle to BAL 45 for 12 yards (55-A.Bee)."),
+                         "D.Henry run for 12 yards")
+        long = gf.short_play("(1:00) 1-A.Aaaaaaaaaa pass deep left to 2-B.Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb to X 3 for 40 "
+                             "yards and then a lot more words follow here", touchdown=1, width=40)
+        self.assertLessEqual(len(long), 40)
+        self.assertTrue(long.endswith("… · TD"))
 
     def test_figures(self) -> None:
         colors = {"HOM": "#2a78d6", "AWY": "#eb6834"}
@@ -82,6 +111,10 @@ class GameFlowTest(unittest.TestCase):
         line = wp.data[-1]
         self.assertEqual(line.y[-1], 1.0)  # home won 7-6: worm ends at 100%
         self.assertEqual(line.x[-1], 3660)
+        lines = {trace.name: trace for trace in wp.data if trace.name in ("Neutral", "Spread-adjusted")}
+        self.assertEqual(set(lines), {"Neutral", "Spread-adjusted"})
+        self.assertAlmostEqual(lines["Spread-adjusted"].y[0], 0.55)
+        self.assertAlmostEqual(lines["Neutral"].y[0], 0.5)
         worm = gf.build_epa_worm(self.plays, colors)
         finals = {trace.name: trace.y[-1] for trace in worm.data}
         self.assertAlmostEqual(finals["AWY offense"], -0.2)

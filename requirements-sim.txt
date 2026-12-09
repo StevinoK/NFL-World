@@ -8,6 +8,7 @@ nfl-data-py
 numpy
 pandas
 plotly
+python-docx
 requests
 scikit-learn==1.6.1
 scipy
